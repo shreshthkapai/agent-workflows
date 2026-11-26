@@ -65,7 +65,7 @@ aw models set arena_runners opus:high sol:high   # a panel runs one subagent per
 An entry is `model`, `model:effort`, or `model:effort:fast`. Only Codex models have a fast tier. A list is a panel, one subagent per entry. A single-model role may instead be a `{ pool = [...] }` table, which runs one subagent per spawn and hands out its entries in turn, so `["sol", "sol", "opus"]` sends two of every three spawns to Codex. `aw-run` keeps the turn in `~/.local/state/agent-workflows/pool-turns.json`. A panel role stays a list, because its skill launches each seat with `--index`, which a pool rejects. `aw models set` rejects an unknown role, model, or effort and leaves the file unchanged. To add a model, edit `~/.config/agent-workflows/models.toml`. `/setup-pstack` walks you through every role.
 
 ```toml
-budget = "large"            # effort for entries that name none: unlimited=max, large=xhigh, medium=high, small=medium
+budget = "large"            # effort for entries that name none: large=xhigh, medium=high, small=medium
 
 [models.opus]
 provider = "claude"

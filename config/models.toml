@@ -2,7 +2,7 @@
 # Installed to ~/.config/agent-workflows/models.toml; edit that copy, or run /setup-pstack.
 # Resolve a role with `aw-run --resolve <role>`. Run a cross-provider role with `aw-run <role>`.
 
-# Starting effort for every role. unlimited = max, large = xhigh, medium = high, small = medium.
+# Starting effort for every role. large = xhigh, medium = high, small = medium. No role runs above xhigh.
 budget = "large"
 
 # Each model names the CLI that runs it (claude, codex, or grok), so each call bills that CLI's plan.
