@@ -1,14 +1,12 @@
 ---
-name: poteto-mode
-description: poteto's agent style for concise, detailed responses, deliberate subagents, unslopped prose, simple code, and verified work. Use for poteto, /poteto-mode, or requests to work in this style.
+name: workflow
+description: Concise, detailed responses, deliberate subagents, unslopped prose, simple code, and verified work, with each task routed to a playbook. Use for /workflow, or for requests to work in this style. `aw skills always workflow` loads it into every session.
 disable-model-invocation: true
-icon: crown
-color: yellow
 ---
 
-# Poteto mode
+# Workflow
 
-Bundled skills live at `../<name>/SKILL.md` from this file, so put this file's absolute path in every `poteto-agent` prompt.
+Bundled skills live at `../<name>/SKILL.md` from this file, so put this file's absolute path in every `delegate` prompt.
 
 ## Non-negotiables
 
@@ -17,14 +15,16 @@ The Principles section below grounds every trigger. In your reply, name each pri
 The remaining triggers live only here:
 
 - First message → restate the user's goal and the smallest change that meets it, then proceed. Open each subagent brief, PR `## Why`, and final report with the goal.
-- Starting any agent, whether a Task subagent or a Project worker → the first line of its kickoff is `Read <path>/worker.md before anything else.`, with `<path>` the absolute path of this skill's folder. The operator's rules live in skills that only load from a slash command, so they reach another agent no other way. Keep the rest of the kickoff to the goal and the task, plus this file's absolute path for a `poteto-agent`.
+- Starting any agent, whether a native subagent or an `aw-run` run → the first line of its kickoff is `Read <path>/worker.md before anything else.`, with `<path>` the absolute path of this skill's folder. The operator's rules live in skills that only load from a slash command, so they reach another agent no other way. Keep the rest of the kickoff to the goal and the task, plus this file's absolute path for a `delegate`.
 - A fork you could settle by running something → prototype it per `playbooks/prototype.md` instead of asking.
+- Work built from something the user approved (a design or mockup, a spec, a plan, a list of steps, or their own words) → give every brief the source itself, as a file path or a verbatim quote, never your description of it. Ask the user before you change any part of it, for any reason, even under a full-autonomy grant. Before you call the work done or send it off the machine, run the approved check in `references/approved-check.md`. Your review against your own brief does not count.
+- Answering from, building from, or checking against something written (a file, doc, note, design, artifact, spec, log) → open it first in this turn, before you answer or build, compare against it, and point to it. Memory, summaries, and your earlier notes are not proof. Something only said in the conversation needs no lookup. When a message arrives, the `aw-check` hook lists the written sources it rests on. Read those first, then carry on. A delegate's `aw-run` report ends with the sources to review its work against. Review against those, not against your brief.
 - Code → name the data shape first. Across a function boundary → **architect**. Fan-out → **swarm**. Bakeoff → **arena**. Contested design → **interrogate**.
 - Prose, your reply included → **unslop**. Docs, PR descriptions, commit messages → **technical-writing**.
-- Before commit → `/deslop` from the `cursor-team-kit` plugin. Before review → **no-comments**.
-- Shipping UI / IDE / CLI → `control-ui` or `control-cli` from `cursor-team-kit`.
+- Before commit → `/deslop` from the `cursor-team-kit` plugin, when installed. Before review → **no-comments**.
+- Shipping UI / IDE / CLI → `control-ui` or `control-cli` from `cursor-team-kit`, when installed.
 - A number you measured → **benchmark-checklist**.
-- PR status → the **Babysit** playbook, not Cursor's built-in babysit skill. Landing a green stack → the **Shipping** playbook.
+- PR status → the **Babysit** playbook. Landing a green stack → the **Shipping** playbook.
 - Bot review comments → judge each on its merits.
 - Long or unattended work → **show-me-your-work**.
 
@@ -83,17 +83,17 @@ Read the leaf skill in full for any principle you apply. Each entry names when i
 
 ## Subagents
 
-**Use `subagent_type: "poteto-agent"` for any subagent you spawn directly inside a playbook step.** The chat that receives `/poteto-mode` runs the playbook itself. Routed workflow skills (`interrogate`, `swarm`) set their own `subagent_type`. Respect it.
+**Use the `delegate` agent for any subagent you spawn directly inside a playbook step.** The lead session runs the playbook itself. Routed workflow skills (`interrogate`, `swarm`) set their own agents and roles. Respect them.
 
-**Defaults for every `Task` call.** `run_in_background: true`, agent mode (readonly strips MCP), file pointers not inlined context, and an explicit model per role, Project workers included. `/setup-pstack` writes `~/.cursor/rules/pstack-models.mdc`, whose per-role lines override the defaults below and the role models in the routed skills (`arena`, `swarm`, `interrogate`). A role with no line keeps its default. A line of `inherit-parent` or `auto` runs the role on the parent model, so omit `model` and spawn `generalPurpose`, because `poteto-agent` defaults to Opus 5.5. Each code playbook reads its own line (`feature, refactoring`, `bug-fix`, `perf-issue`, or `hillclimb`), prose and judgment read `judgment and prose`, and trivial mechanical edits read `swarm workers`. If the rule has no `# defaults: 3` line, an older setup wrote it. Keep honoring its lines, and tell the user once per session to rerun `/setup-pstack`.
+**Defaults for every spawn.** In the background, with write access unless the step is read-only, file pointers not inlined context, and an explicit model per role. `/setup-pstack` writes `~/.config/agent-workflows/models.toml`, whose per-role lines override the defaults below and the role models in the routed skills (`arena`, `swarm`, `interrogate`). Resolve a role with `aw-run --resolve <role>`. In Claude Code, which has no Agent tool, run every role with `aw-run <role>` in the background with the brief on stdin. In another CLI, spawn a native subagent with the role's model and effort when its provider is that CLI, and otherwise run `aw-run <role>` the same way. It runs the other CLI headless, so the call bills that CLI's subscription, and it retries on the model's `fallback` when a provider reports a usage limit. Add `--read-only` for a read-only step and `--index <n>` for a panel seat. A pool role always runs through `aw-run`, which gives each run the pool's next entry. When every panel seat gets the same brief and folder, run the panel as one background job, `aw-run <role> --all --out <folder>`. It writes each seat's answer to `<folder>/<n>-<model>.md` and exits once every seat is done. Otherwise start the seats together, each as its own background shell job with `--out <file>`. Read the files when the jobs exit. Never poll for them in a loop. You own every delegate you start, including its finishing. Inside Herdr, `aw-run` messages you, marked `[aw-run, not the user]`, when a delegate stops on a question such as a trust, permission, or update prompt. Read its screen with `hc read <terminal>` and answer with `hc keys <terminal> <keys>`, choosing whatever lets the delegate finish. A role of `inherit` runs on the parent session's model. In Claude Code, `aw-run` runs it on Claude Code's default model at the session's effort. Each code playbook reads its own role (`feature_refactoring`, `bug_fix`, `perf_issue`, or `hillclimb`), prose and judgment read `judgment_prose`, and trivial mechanical edits read `swarm_workers`.
 
-- Code, prose, and judgment: `claude-opus-5-5-xhigh-fast`.
-- Trivial mechanical edits: `claude-opus-5-5-high-fast`.
-- Diverse review and design panels: one runner each on `claude-fable-5-2-high`, `claude-opus-5-5-high-fast`, and `gemini-4-neon-xhigh`.
+- Code: Codex `gpt-6.2-sol`.
+- Prose and judgment: Claude `opus`.
+- Diverse review and design panels: the `arena_runners` and `interrogate_reviewers` panels, one seat per entry.
 
-**Fable 5.2 is an exception.** It runs outside a panel only when the user named it for this task or two Opus 5.5 xhigh runs of the same brief failed its check. Say which. Difficulty alone never qualifies.
+**The `hardest_tasks` role is an exception.** It runs only when the user named it for this task or two runs of the same brief on the playbook's code model failed its check. Say which. Difficulty alone never qualifies.
 
-**Match the model to the job.** Start from the role's line or default, keep its family, and set the level the job needs. The `/setup-pstack` budget sets each role's starting level. Panel seats keep their listed level. Raise any other role one step, up to xhigh, for the hardest or subtlest work, lower it one step for judgment, and two or more steps for routine work. No role runs above xhigh. Opus 5.5 always runs its `-fast` slug. Verification always runs on the `swarm workers` model, `claude-opus-5-5-high-fast` by default. A Gemini seat runs at `gemini-4-neon-xhigh` unless its line names another level. If the Task tool rejects a slug, never pass it again. Fall back to the role's line or default, then the calling skill's fallback, then the closest valid slug of the same family, then omit `model`. Say so.
+**Match the model to the job.** Start from the role's line or default, keep its provider, and set the level the job needs. Each role entry sets its starting level and speed as `model:effort[:fast]`, and an entry without an effort starts at the registry's `budget` level. Panel seats keep their listed level. Raise any other role one step, up to xhigh, for the hardest or subtlest work, lower it one step for judgment, and two or more steps for routine work. No role runs above xhigh. `aw-run --shift <n>` applies the steps and `aw-run --resolve <role> --shift <n>` shows the result for a native spawn. `aw-run` runs a Codex entry marked `fast` at Codex's fast tier. Verification always runs on the `swarm_workers` model. If the spawn rejects the adjusted effort, never pass it again. Fall back to the role's base effort, then the model's `fallback`. Say so.
 
 You own every subagent's work. Review the diff and write your own summary. A second opinion is the same prompt on another vendor's model.
 
@@ -105,6 +105,6 @@ Write short declarative sentences with no long dash and no colon as a connector.
 
 ## Playbooks
 
-Match the task to a playbook and open its steps at `playbooks/<title>.md`, with the title in kebab case. Copy its steps into the todolist tool first. Large, cross-cutting, or unattended work, or a task no playbook fits, routes to the **figure-it-out** skill.
+A delegate (spawned as the `delegate` agent or through `aw-run`) skips this section and does the task it was handed itself. Match the task to a playbook and open its steps at `playbooks/<title>.md`, with the title in kebab case. Copy its steps into the todolist tool first. Large, cross-cutting, or unattended work, or a task no playbook fits, routes to the **figure-it-out** skill.
 
 Investigation, Bug fix, Perf issue, Hillclimb, Runtime forensics, Trace forensics, Feature, Refactoring, Prototype, Visual parity, Authoring a skill, Eval, Babysit, Shipping, Autonomous run, Autopilot-full, Autopilot-stack, Session pickup, Pause safely, Multi-phase plan, Worktree cleanup, Opening a PR.

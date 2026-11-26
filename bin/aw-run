@@ -22,8 +22,8 @@ import time
 import tomllib
 import uuid
 
-EFFORTS = ["low", "medium", "high", "xhigh", "max"]
-BUDGETS = {"unlimited": "max", "large": "xhigh", "medium": "high", "small": "medium"}
+EFFORTS = ["low", "medium", "high", "xhigh"]
+BUDGETS = {"unlimited": "xhigh", "large": "xhigh", "medium": "high", "small": "medium"}
 # A delegate's question goes to the lead that started it, which owns the delegate finishing and answers it.
 ASK_WAIT = 600
 LIMIT = re.compile(r"usage limit|rate limit|limit reached|quota|too many requests|\b429\b", re.I)
@@ -526,7 +526,7 @@ def main():
         # Claude Code has no Agent tool, so an inherit seat runs headless on its default model at the session's effort.
         effort = os.environ.get("CLAUDE_EFFORT")
         effort = effort if effort in EFFORTS else BUDGETS[registry.get("budget", "large")]
-        seat = {**seat, "provider": "claude", "effort": EFFORTS[min(max(EFFORTS.index(effort) + args.shift, 0), 4)],
+        seat = {**seat, "provider": "claude", "effort": EFFORTS[min(max(EFFORTS.index(effort) + args.shift, 0), len(EFFORTS) - 1)],
                 "speed": "standard", "fallbacks": []}
     attempts = [seat["name"]] + ([] if args.no_fallback else seat["fallbacks"])
     for attempt, name in enumerate(attempts):
