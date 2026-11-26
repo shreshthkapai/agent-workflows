@@ -53,11 +53,31 @@ def last_usage(events):
     return usage
 
 
+READ_ONLY_GIT = ["diff", "show", "log", "status", "blame", "rev-parse", "merge-base", "ls-files", "grep"]
+READ_ONLY_SHELL = [f"git {command}" for command in READ_ONLY_GIT] + ["grep", "rg", "ls", "cat", "head", "tail", "wc"]
+
+
+READ_ONLY_NOTE = ("This run is read-only. Read any file by its absolute path. The shell runs read-only commands, one "
+                  "per call or piped into each other: " + ", ".join(READ_ONLY_SHELL) + ", or `git -C <dir> <command>` for another repository. "
+                  "It refuses `cd`, `;`, `&&`, redirects, and anything that writes.\n\n")
+
+
+def claude_permissions(read_only):
+    """Read-only seats may read anywhere a brief points (home, skills, scratchpads under /tmp) but never write."""
+    if not read_only:
+        return ["--permission-mode", "auto"]
+    readable = dict.fromkeys([str(Path.home()), "/tmp", tempfile.gettempdir()])
+    looks = [f"Bash({command}:*)" for command in READ_ONLY_SHELL]
+    looks += [f"Bash(git -C * {command} *)" for command in READ_ONLY_GIT]
+    return ["--permission-mode", "dontAsk", "--add-dir", *readable, "--allowedTools", *looks,
+            "--disallowedTools", "Edit", "Write", "NotebookEdit", "Bash(git *--output*)"]
+
+
 def claude_command(choice, read_only, cwd, files):
     model = ["--model", choice["model"]] if choice["model"] else []
     agent = ["--agent", choice["agent"]] if choice["agent"] else []
-    return ["claude", "-p", *agent, *model, "--effort", choice["effort"],
-            "--permission-mode", "plan" if read_only else "auto", "--output-format", "json"]
+    return ["claude", "-p", *agent, *model, "--effort", choice["effort"], *claude_permissions(read_only),
+            "--output-format", "json"]
 
 
 def claude_parse(result, files):
@@ -108,7 +128,7 @@ def claude_interactive(choice, read_only, cwd, session):
     model = ["--model", choice["model"]] if choice["model"] else []
     agent = ["--agent", choice["agent"]] if choice["agent"] else []
     return ["env", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1", "claude", "--session-id", session, *agent, *model,
-            "--effort", choice["effort"], "--permission-mode", "dontAsk" if read_only else "auto",
+            "--effort", choice["effort"], *claude_permissions(read_only),
             "--settings", '{"skipAutoPermissionPrompt": true}']
 
 
@@ -120,7 +140,7 @@ def transcript_entries(path):
                 yield event
 
 
-def codex_transcript(nonce, started):
+def codex_transcript(nonce, started, settled=True):
     root = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "sessions"
     for path in root.glob("**/rollout-*.jsonl"):
         if path.stat().st_mtime < started:
@@ -142,16 +162,28 @@ def codex_transcript(nonce, started):
     return "", {"usage": None}
 
 
-def claude_transcript(session, started):
+TURN_ENDS = {"end_turn", "stop_sequence", "max_tokens", "refusal"}
+
+
+def claude_transcript(session, started, settled=True):
+    """The text of the message that ended the turn, or "" while the turn is still open.
+
+    A status line written mid-turn has stop_reason `tool_use`, so it is never the answer. With `settled`, the
+    turn also needs the `turn_duration` row Claude Code writes once the whole message is on disk."""
     root = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / "projects"
     for path in root.glob(f"*/{session}.jsonl"):
-        text, cost, messages = "", None, {}
+        cost, messages, last, parts, ended, closed = None, {}, None, [], False, False
         for event in transcript_entries(path):
             if event.get("type") == "assistant":
                 message = event.get("message", {})
-                text = "\n".join(part["text"] for part in message.get("content", []) if part.get("type") == "text") or text
+                if message.get("id") != last:
+                    last, parts = message.get("id"), []
+                parts += [part["text"] for part in message.get("content", []) if part.get("type") == "text"]
+                ended, closed = message.get("stop_reason") in TURN_ENDS, False
                 if message.get("usage"):
                     messages[message["id"]] = message["usage"]
+            elif event.get("type") == "system" and event.get("subtype") == "turn_duration":
+                closed = True
             elif event.get("type") == "cost-state":
                 cost = event.get("totalCostUSD")
         usage = {}
@@ -159,6 +191,7 @@ def claude_transcript(session, started):
             for key, value in tokens.items():
                 if isinstance(value, (int, float)):
                     usage[key] = usage.get(key, 0) + value
+        text = "\n".join(parts) if ended and (closed or not settled) else ""
         return text, {"usage": usage or None, "cost_usd": cost}
     return "", {"usage": None, "cost_usd": None}
 
@@ -392,8 +425,8 @@ def run_herdr(provider, choice, brief, read_only, cwd, role, seat, session):
                 result = hc_wait(address)
                 continue
             # The CLI can report the turn over before its transcript has the final message.
-            for _ in range(20):
-                text, details = provider["transcript"](session, launched)
+            for attempt in range(60):
+                text, details = provider["transcript"](session, launched, settled=attempt < 59)
                 if text:
                     break
                 time.sleep(0.5)
@@ -413,6 +446,8 @@ def run_herdr(provider, choice, brief, read_only, cwd, role, seat, session):
 def run(choice, brief, read_only, cwd, role, seat):
     provider = PROVIDERS[choice["provider"]]
     brief = provider["brief"](brief, choice["agent"])
+    if read_only and choice["provider"] == "claude":
+        brief = READ_ONLY_NOTE + brief
     session = str(uuid.uuid4())
     herdr_brief = brief + f"\n\n<!-- aw-run {session} -->"
     if (os.environ.get("HC_TERMINAL_ID") and shutil.which("hc") and provider.get("herdr")
@@ -493,7 +528,7 @@ def main():
     parser.add_argument("--all", action="store_true",
                         help="run every panel seat at once on the same brief; --out names a folder for their answers")
     parser.add_argument("--shift", type=int, default=0, help="effort steps from the budget level, e.g. -2 or 1")
-    parser.add_argument("--read-only", action="store_true", help="run in the CLI's read-only sandbox or plan mode")
+    parser.add_argument("--read-only", action="store_true", help="read anywhere, write nothing (Claude: dontAsk with home and /tmp readable; Codex and Grok: read-only sandbox)")
     parser.add_argument("--cd", type=Path, default=Path.cwd(), help="working directory for the run")
     parser.add_argument("--out", type=Path, help="also write the final message here")
     child = parser.add_mutually_exclusive_group()

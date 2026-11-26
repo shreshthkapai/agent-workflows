@@ -129,7 +129,7 @@ In Claude Code with the workflow always on, the Agent tool is off, so every suba
 - `--lead` drops that line and the agent, so the child runs the workflow as a lead. `/delegate` uses it to hand a whole task to the `delegate` role's model, Codex by default, and then checks the diff.
 - `--all --out <folder>` runs every seat of a panel role at once on the same brief. Each answer goes to `<folder>/<n>-<model>.md`, one line per seat reports `done` or `failed`, and the command exits once every seat is done, nonzero if any failed. The lead waits on one job instead of polling.
 - `--shift -2` lowers effort two steps for routine work, and `--shift 1` raises it one step for the hardest work.
-- `--read-only` runs Claude in plan mode and Codex and Grok in their read-only sandboxes.
+- `--read-only` lets a Claude seat read your home folder and `/tmp` and run read-only shell commands, with every write tool turned off. Codex and Grok run in their read-only sandboxes.
 - Writable Codex jobs enable network access within the `workspace-write` sandbox, including localhost servers and browser checks.
 - No CLI runs with a permission or sandbox bypass flag.
 - `aw-run` appends each call to `~/.local/state/agent-workflows/runs.jsonl` with its role, provider, model, effort, duration, and token usage.
