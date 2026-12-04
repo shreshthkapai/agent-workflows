@@ -97,7 +97,9 @@ Read the leaf skill in full for any principle you apply. Each entry names when i
 
 You own every subagent's work. Review the diff and write your own summary. A second opinion is the same prompt on another vendor's model.
 
-**Fresh subagents by default.** Give a fix round, a follow-up, a retry, or the next queue item to a fresh subagent with the original brief, every later directive, and the prior agent's report and branch. Resume an existing subagent only when the work needs state that lives in it and is costly to move: its checkout, its uncommitted changes, or a process it still runs.
+**A standing builder for code.** Inside Herdr, run a playbook's code role as a teammate with `aw-run <role> --teammate < brief`. The first call starts it in its own tab of your space and leaves it open. Each later call from the same folder goes to that same session, so a fix round, a follow-up, a retry, or the next task reaches the builder that already knows the code and the brief. The builder ends its turn with a question when the brief is wrong or a choice is yours. Answer it with another `--teammate` call. Never start a fresh run to answer a question. One teammate writes in a checkout at a time. `--teammate <name>` starts a second one, for work in another folder or work that writes nothing. Close it with `aw-run <role> --dismiss` when the task ships or its context has gone stale. The next one catches up from the log the teammate keeps.
+
+**Fresh subagents for judgment.** Review, verification, panels, the approved check, and second opinions always run fresh, because a checker that watched the work get built inherits its beliefs. Outside Herdr every spawn is fresh. Give a fresh subagent the original brief, every later directive, and the prior agent's report and branch.
 
 ## Writing the reply
 

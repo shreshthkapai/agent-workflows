@@ -10,6 +10,7 @@ resolves to the first installed model in its fallback chain.
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -140,41 +141,64 @@ def transcript_entries(path):
                 yield event
 
 
-def codex_transcript(nonce, started, settled=True):
+def has_turn_marker(content, marker):
+    if isinstance(content, str):
+        return marker in content
+    return any(marker in part.get("text", "") for part in content if part.get("type") in ("text", "input_text"))
+
+
+def codex_transcript(_session, nonce, started, settled=True):
     root = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "sessions"
+    marker = f"<!-- aw-run {nonce} -->"
     for path in root.glob("**/rollout-*.jsonl"):
         if path.stat().st_mtime < started:
             continue
-        matched, text, usage = False, "", None
+        matched, usage = False, None
         for event in transcript_entries(path):
             payload = event.get("payload", {})
             if not isinstance(payload, dict):
                 continue
             if (event.get("type") == "response_item" and payload.get("type") == "message"
-                    and payload.get("role") == "user"):
-                matched |= any(nonce in part.get("text", "") for part in payload.get("content", []))
+                    and payload.get("role") == "user" and has_turn_marker(payload.get("content", []), marker)):
+                matched, usage = True, None
+            elif not matched:
+                continue
             elif payload.get("type") == "task_complete":
-                text = payload.get("last_agent_message") or ""
+                return payload.get("last_agent_message") or "", {"usage": usage}
+            elif payload.get("type") == "task_started":
+                break
             elif payload.get("type") == "token_count":
                 usage = (payload.get("info") or {}).get("total_token_usage")
         if matched:
-            return text, {"usage": usage}
+            return "", {"usage": usage}
     return "", {"usage": None}
 
 
 TURN_ENDS = {"end_turn", "stop_sequence", "max_tokens", "refusal"}
 
 
-def claude_transcript(session, started, settled=True):
+def claude_transcript(session, nonce, _started, settled=True):
     """The text of the message that ended the turn, or "" while the turn is still open.
 
     A status line written mid-turn has stop_reason `tool_use`, so it is never the answer. With `settled`, the
     turn also needs the `turn_duration` row Claude Code writes once the whole message is on disk."""
     root = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / "projects"
+    marker = f"<!-- aw-run {nonce} -->"
     for path in root.glob(f"*/{session}.jsonl"):
+        matched = False
         cost, messages, last, parts, ended, closed = None, {}, None, [], False, False
         for event in transcript_entries(path):
-            if event.get("type") == "assistant":
+            kind = event.get("type")
+            if kind == "user":
+                content = event.get("message", {}).get("content", [])
+                if has_turn_marker(content, marker):
+                    matched = True
+                    cost, messages, last, parts, ended, closed = None, {}, None, [], False, False
+                elif matched and (ended or has_turn_marker(content, "<!-- aw-run ")):
+                    break
+            elif not matched:
+                continue
+            elif kind == "assistant":
                 message = event.get("message", {})
                 if message.get("id") != last:
                     last, parts = message.get("id"), []
@@ -182,9 +206,9 @@ def claude_transcript(session, started, settled=True):
                 ended, closed = message.get("stop_reason") in TURN_ENDS, False
                 if message.get("usage"):
                     messages[message["id"]] = message["usage"]
-            elif event.get("type") == "system" and event.get("subtype") == "turn_duration":
+            elif kind == "system" and event.get("subtype") == "turn_duration":
                 closed = True
-            elif event.get("type") == "cost-state":
+            elif kind == "cost-state":
                 cost = event.get("totalCostUSD")
         usage = {}
         for tokens in messages.values():
@@ -319,8 +343,46 @@ def hc(*args):
     return data
 
 
-def hc_launch(name, cwd, command):
-    return hc("run", "--bg", "--rm", "--no-notify", "--name", name, "--cwd", str(cwd), "--", *command)["address"]
+def herdr_available():
+    return os.environ.get("HC_TERMINAL_ID") and os.environ.get("AW_HERDR") != "0" and shutil.which("hc")
+
+
+def find_teammate(name, cwd):
+    for row in hc("ls", "--label", f"aw.team={name}", "--json")["terminals"]:
+        if row["state"] == "live":
+            terminal = hc("get", row["address"], "--json")
+            if terminal["state"] == "live" and terminal["labels"].get("aw.cwd") == str(cwd):
+                return terminal
+    return None
+
+
+def team_log_path(name, cwd):
+    cwd_hash = hashlib.sha256(os.fsencode(cwd)).hexdigest()[:12]
+    return LOG.parent / "team" / f"{name}-{cwd_hash}.md"
+
+
+def teammate_brief(name, path, brief):
+    note = (f"You are a standing teammate named {name}. This session stays open and the lead will send you more tasks "
+            "here. When a brief is wrong, contradicts the code, or leaves a choice that is the lead's, end your turn "
+            "with the question instead of guessing or giving up. The lead answers in this session and you carry on. "
+            f"Keep a short log at {path}: one line per task with its status, and each decision the lead made. "
+            "Read it first at the start of every turn if you no longer remember the earlier tasks.")
+    if path.exists():
+        note += " A teammate before you left this log. Read it before you start."
+    return note + "\n\n" + brief
+
+
+def hc_launch(name, cwd, command, labels=None):
+    placement = ["--rm"]
+    if labels:
+        lead = hc("get", os.environ["HC_TERMINAL_ID"], "--json")
+        space = lead["labels"].get("herdr.space")
+        placement = ["--no-parent"] if space else ["--outlive-parent"]
+        if space:
+            labels = {**labels, "herdr.space": space, "herdr.tab": labels["aw.team"]}
+        for key, value in labels.items():
+            placement.extend(["--label", f"{key}={value}"])
+    return hc("run", "--bg", *placement, "--no-notify", "--name", name, "--cwd", str(cwd), "--json", "--", *command)["address"]
 
 
 def hc_wait(address):
@@ -346,29 +408,24 @@ def hc_ask_lead(address, name):
     print(f"aw-run: {name} stopped on a question in {address}; {told}", file=sys.stderr)
 
 
-def hc_started(name, cwd, command):
-    address = hc_launch(name, cwd, command)
+def hc_started(address, name):
     questions, asking, asked, launched = 0, False, None, time.monotonic()
-    try:
-        while True:
-            terminal = hc("get", address, "--json")
-            if terminal.get("state") != "live":
-                raise RuntimeError(f"{name} exited before it started")
-            status = terminal.get("status")
-            if status and status.get("state") != "blocked":
-                return address, questions
-            # A CLI waiting on a question either reports blocked or, like Codex's update menu, reports nothing.
-            question = bool(status) or time.monotonic() - launched >= 60
-            if question and not asking:
-                hc_ask_lead(address, name)
-                questions, asked = questions + 1, time.monotonic()
-            asking = question
-            if asked and time.monotonic() - asked >= ASK_WAIT:
-                raise RuntimeError(f"nobody answered {name}'s question within {ASK_WAIT // 60} minutes")
-            time.sleep(0.5)
-    except RuntimeError:
-        hc_kill(address)
-        raise
+    while True:
+        terminal = hc("get", address, "--json")
+        if terminal.get("state") != "live":
+            raise RuntimeError(f"{name} exited before it started")
+        status = terminal.get("status")
+        if status and status.get("state") != "blocked":
+            return questions
+        # A CLI waiting on a question either reports blocked or, like Codex's update menu, reports nothing.
+        question = bool(status) or time.monotonic() - launched >= 60
+        if question and not asking:
+            hc_ask_lead(address, name)
+            questions, asked = questions + 1, time.monotonic()
+        asking = question
+        if asked and time.monotonic() - asked >= ASK_WAIT:
+            raise RuntimeError(f"nobody answered {name}'s question within {ASK_WAIT // 60} minutes")
+        time.sleep(0.5)
 
 
 def hc_send(address, brief):
@@ -395,15 +452,31 @@ def hc_kill(address):
     subprocess.run(["hc", "kill", address], capture_output=True, text=True)
 
 
-def run_herdr(provider, choice, brief, read_only, cwd, role, seat, session):
-    name = re.sub(r"[^a-z0-9_-]", "-", role.lower())[:32 - len(f"-{seat}-{os.getpid()}")] + f"-{seat}-{os.getpid()}"
+def run_herdr(provider, choice, brief, read_only, cwd, role, seat, session, nonce, teammate, existing):
+    suffix = f"-{seat}-{os.getpid()}"
+    if teammate:
+        key = hashlib.sha256(os.fsencode(f"{teammate}\0{cwd}")).hexdigest()
+        suffix = f"-{key[:16]}"
+    name = re.sub(r"[^a-z0-9_-]", "-", (teammate or role).lower())[:32 - len(suffix)] + suffix
     started = time.monotonic()
     launched = time.time()
+    address, questions, limited = None, 0, False
     try:
-        address, questions = hc_started(name, cwd, provider["command"](choice, read_only, cwd, session))
-    except (OSError, RuntimeError) as error:
-        raise NotStarted(str(error)) from error
-    try:
+        if existing:
+            address = existing["address"]
+            print(f"aw-run: continued teammate {teammate} in {address}", file=sys.stderr)
+        else:
+            labels = {"aw.team": teammate, "aw.cwd": str(cwd), "aw.session": session,
+                      "aw.provider": choice["provider"]} if teammate else None
+            try:
+                address = hc_launch(name, cwd, provider["command"](choice, read_only, cwd, session), labels)
+                if teammate:
+                    print(f"aw-run: started teammate {teammate} in {address}", file=sys.stderr)
+                questions = hc_started(address, name)
+            except (OSError, RuntimeError) as error:
+                if address:
+                    hc_kill(address)
+                raise NotStarted(str(error)) from error
         sent = hc_send(address, brief)
         result = sent.get("wait") or (hc_wait(address) if sent.get("started") else {"reason": "not_started"})
         asked = None
@@ -426,35 +499,51 @@ def run_herdr(provider, choice, brief, read_only, cwd, role, seat, session):
                 continue
             # The CLI can report the turn over before its transcript has the final message.
             for attempt in range(60):
-                text, details = provider["transcript"](session, launched, settled=attempt < 59)
+                text, details = provider["transcript"](session, nonce, launched, settled=attempt < 59)
                 if text:
                     break
                 time.sleep(0.5)
-            screen = hc_screen(address)
             failed = reason != "status" or status not in ("idle", "done") or not text
-            limited = failed and bool(LIMIT.search(text + screen))
+            limited = failed and bool(LIMIT.search(text + hc_screen(address)))
             if not text:
-                text = f"aw-run: {name} returned no final message"
+                subject = f"teammate {teammate} in {address}" if teammate else name
+                problem = "hit a usage limit" if limited else "returned no final message"
+                text = f"aw-run: {subject} {problem}"
             return text, failed, limited, {"exit": int(failed), "seconds": round(time.monotonic() - started, 1), **details,
                                            **({"questions": questions} if questions else {})}
     except (OSError, RuntimeError, KeyError) as error:
         return f"aw-run: {error}", True, False, {"exit": 1, "seconds": round(time.monotonic() - started, 1), "usage": None}
     finally:
-        hc_kill(address)
+        if address and (not teammate or (not existing and limited)):
+            hc_kill(address)
 
 
-def run(choice, brief, read_only, cwd, role, seat):
+def run(choice, brief, read_only, cwd, role, seat, teammate=None, existing=None):
     provider = PROVIDERS[choice["provider"]]
-    brief = provider["brief"](brief, choice["agent"])
-    if read_only and choice["provider"] == "claude":
-        brief = READ_ONLY_NOTE + brief
-    session = str(uuid.uuid4())
-    herdr_brief = brief + f"\n\n<!-- aw-run {session} -->"
-    if (os.environ.get("HC_TERMINAL_ID") and shutil.which("hc") and provider.get("herdr")
-            and os.environ.get("AW_HERDR") != "0" and len(herdr_brief.encode()) <= 100_000):
+    if existing:
+        labels = existing["labels"]
+        provider, session = PROVIDERS[labels["aw.provider"]], labels["aw.session"]
+    else:
+        if teammate:
+            brief = teammate_brief(teammate, team_log_path(teammate, cwd), brief)
+        brief = provider["brief"](brief, choice["agent"])
+        if read_only and choice["provider"] == "claude":
+            brief = READ_ONLY_NOTE + brief
+        session = str(uuid.uuid4())
+    nonce = str(uuid.uuid4())
+    herdr_brief = brief + f"\n\n<!-- aw-run {nonce} -->"
+    can_send = len(herdr_brief.encode()) <= 100_000
+    if teammate and not can_send:
+        sys.exit("aw-run: --teammate brief exceeds Herdr's 100000-byte limit")
+    if teammate and not provider.get("herdr"):
+        sys.exit(f"aw-run: --teammate is unavailable for {choice['provider']}")
+    if (teammate or herdr_available()) and provider.get("herdr") and can_send:
         try:
-            return run_herdr(provider["herdr"], choice, herdr_brief, read_only, cwd, role, seat, session)
+            return run_herdr(provider["herdr"], choice, herdr_brief, read_only, cwd, role, seat, session, nonce,
+                             teammate, existing)
         except NotStarted as error:
+            if teammate:
+                sys.exit(f"aw-run: {error}")
             print(f"aw-run: {error}, so it runs headless instead", file=sys.stderr)
     with tempfile.TemporaryDirectory(prefix="aw-run-") as scratch:
         files = {"message": str(Path(scratch) / "message.md"), "prompt": str(Path(scratch) / "prompt.md")}
@@ -520,32 +609,7 @@ def run_panel(args, seats, pool):
     sys.exit(1 if failed else 0)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("role")
-    parser.add_argument("--resolve", action="store_true", help="print the resolved model(s) and exit")
-    parser.add_argument("--index", type=int, help="panel seat to run, for list roles")
-    parser.add_argument("--all", action="store_true",
-                        help="run every panel seat at once on the same brief; --out names a folder for their answers")
-    parser.add_argument("--shift", type=int, default=0, help="effort steps from the budget level, e.g. -2 or 1")
-    parser.add_argument("--read-only", action="store_true", help="read anywhere, write nothing (Claude: dontAsk with home and /tmp readable; Codex and Grok: read-only sandbox)")
-    parser.add_argument("--cd", type=Path, default=Path.cwd(), help="working directory for the run")
-    parser.add_argument("--out", type=Path, help="also write the final message here")
-    child = parser.add_mutually_exclusive_group()
-    child.add_argument("--agent", default="delegate", help="installed agent the child runs as")
-    child.add_argument("--lead", action="store_true", help="run the child as a lead that follows the workflow itself")
-    parser.add_argument("--no-fallback", action="store_true", help="fail instead of switching to a fallback")
-    args = parser.parse_args()
-    registry = load()
-    seats, pool = resolve(registry, args.role, args.shift)
-    if args.resolve:
-        print(json.dumps({"pool": seats} if pool else seats if len(seats) > 1 else seats[0]))
-        return
-    if pool and args.index is not None:
-        sys.exit(f"aw-run: role {args.role!r} is a pool whose entries take turns; drop --index")
-    if args.all:
-        run_panel(args, seats, pool)
-        return
+def run_role(args, registry, seats, pool, teammate=None, existing=None):
     index = args.index or 0
     if not 0 <= index < len(seats):
         sys.exit(f"aw-run: role {args.role!r} has {len(seats)} seat(s)")
@@ -563,15 +627,18 @@ def main():
         effort = effort if effort in EFFORTS else BUDGETS[registry.get("budget", "large")]
         seat = {**seat, "provider": "claude", "effort": EFFORTS[min(max(EFFORTS.index(effort) + args.shift, 0), len(EFFORTS) - 1)],
                 "speed": "standard", "fallbacks": []}
-    attempts = [seat["name"]] + ([] if args.no_fallback else seat["fallbacks"])
+    attempts = [seat["name"]] + ([] if args.no_fallback or existing else seat["fallbacks"])
     for attempt, name in enumerate(attempts):
         entry = seat if name == "inherit" else registry["models"][name]
         fast = seat["speed"] == "fast" and PROVIDERS[entry["provider"]].get("fast")
         choice = {"provider": entry["provider"], "model": entry["model"], "effort": seat["effort"],
                   "speed": "fast" if fast else "standard", "agent": None if args.lead else args.agent}
-        text, failed, limited, outcome = run(choice, brief, args.read_only, args.cd, args.role, index)
-        log({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "role": args.role, "seat": index, "model_name": name,
-             **choice, "read_only": args.read_only, "limited": limited, **({"pool": True} if pool else {}),
+        text, failed, limited, outcome = run(choice, brief, args.read_only, args.cd, args.role, index, teammate, existing)
+        execution = {"provider": existing["labels"]["aw.provider"]} if existing else {
+            "model_name": name, **choice, "read_only": args.read_only,
+        }
+        log({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "role": args.role, "seat": index, **execution,
+             "limited": limited, **({"pool": True} if pool else {}),
              **({"fallback_from": attempts[attempt - 1]} if attempt else {}), **outcome})
         if not limited or attempt == len(attempts) - 1:
             break
@@ -583,6 +650,104 @@ def main():
         args.out.write_text(text)
     print(text)
     sys.exit(1 if failed else 0)
+
+
+def run_teammate(args, registry, seats, name):
+    path = team_log_path(name, args.cd)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            terminal = find_teammate(name, args.cd)
+            suffix = f" in {terminal['address']}" if terminal else ""
+            sys.exit(f"aw-run: teammate {name}{suffix} already has a turn in progress")
+        existing = find_teammate(name, args.cd)
+        if existing:
+            status = (existing.get("status") or {}).get("state")
+            if status not in ("idle", "done"):
+                sys.exit(f"aw-run: teammate {name} in {existing['address']} is {status or 'not ready'}")
+        run_role(args, registry, seats, False, name, existing)
+
+
+def dismiss_teammate(name, cwd):
+    if not shutil.which("hc"):
+        sys.exit("aw-run: --dismiss requires hc")
+    terminal = find_teammate(name, cwd)
+    if terminal:
+        address = terminal["address"]
+        hc("kill", address, "--json")
+        hc("rm", address, "--json")
+        print(f"aw-run: dismissed teammate {name} in {address}", file=sys.stderr)
+    else:
+        print(f"aw-run: no live teammate {name} in {cwd}", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("role")
+    parser.add_argument("--resolve", action="store_true", help="print the resolved model(s) and exit")
+    parser.add_argument("--index", type=int, help="panel seat to run, for list roles")
+    parser.add_argument("--all", action="store_true",
+                        help="run every panel seat at once on the same brief; --out names a folder for their answers")
+    parser.add_argument("--shift", type=int, default=0, help="effort steps from the budget level, e.g. -2 or 1")
+    parser.add_argument("--read-only", action="store_true", help="read anywhere, write nothing (Claude: dontAsk with home and /tmp readable; Codex and Grok: read-only sandbox)")
+    parser.add_argument("--cd", type=Path, default=Path.cwd(), help="working directory for the run")
+    parser.add_argument("--out", type=Path, help="also write the final message here")
+    child = parser.add_mutually_exclusive_group()
+    child.add_argument("--agent", default="delegate", help="installed agent the child runs as")
+    child.add_argument("--lead", action="store_true", help="run the child as a lead that follows the workflow itself")
+    team = parser.add_mutually_exclusive_group()
+    team.add_argument("--teammate", nargs="?", const="", metavar="NAME",
+                      help="send a turn to a standing Herdr teammate (default name: role)")
+    team.add_argument("--dismiss", nargs="?", const="", metavar="NAME",
+                      help="kill and remove a standing Herdr teammate (default name: role)")
+    parser.add_argument("--no-fallback", action="store_true", help="fail instead of switching to a fallback")
+    args = parser.parse_args()
+    teammate = (args.teammate or args.role) if args.teammate is not None else None
+    if teammate is not None or args.dismiss is not None:
+        if args.resolve:
+            sys.exit("aw-run: --resolve cannot be used with --teammate or --dismiss")
+        name = teammate if teammate is not None else args.dismiss or args.role
+        if not name or any(char in name for char in "/\r\n"):
+            sys.exit("aw-run: teammate name must be a single filename component on one line")
+        args.cd = args.cd.resolve()
+        if args.dismiss is not None:
+            try:
+                dismiss_teammate(name, args.cd)
+            except (OSError, RuntimeError) as error:
+                sys.exit(f"aw-run: {error}")
+            return
+        if args.all:
+            sys.exit("aw-run: --teammate cannot be used with --all")
+        if not herdr_available():
+            sys.exit("aw-run: --teammate requires Herdr (HC_TERMINAL_ID and hc, with AW_HERDR enabled)")
+    registry = load()
+    seats, pool = resolve(registry, args.role, args.shift)
+    if args.resolve:
+        print(json.dumps({"pool": seats} if pool else seats if len(seats) > 1 else seats[0]))
+        return
+    if teammate:
+        if pool:
+            sys.exit("aw-run: --teammate cannot be used with a pool role")
+        if len(seats) > 1 and args.index is None:
+            sys.exit("aw-run: --teammate requires --index for a multi-seat role")
+        index = args.index or 0
+        if 0 <= index < len(seats):
+            provider = seats[index]["provider"]
+            if provider != "inherit" and not PROVIDERS[provider].get("herdr"):
+                sys.exit(f"aw-run: --teammate is unavailable for {provider}")
+        try:
+            run_teammate(args, registry, seats, teammate)
+        except (OSError, RuntimeError) as error:
+            sys.exit(f"aw-run: {error}")
+        return
+    if pool and args.index is not None:
+        sys.exit(f"aw-run: role {args.role!r} is a pool whose entries take turns; drop --index")
+    if args.all:
+        run_panel(args, seats, pool)
+        return
+    run_role(args, registry, seats, pool)
 
 
 if __name__ == "__main__":

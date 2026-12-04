@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: Delegate subagent for code-writing and helper tasks spawned by the lead session. Use for delegates, not as the runner of a playbook itself. Spawn a fresh `delegate` for each new task, and resume one only in the strict cases that the workflow skill's Subagents section names. Reads the `workflow` skill's `SKILL.md` in full before any work, including its inline Principles index. Substituting a general-purpose subagent skips that read and drifts.
+description: Delegate subagent for code-writing and helper tasks spawned by the lead session. Use for delegates, not as the runner of a playbook itself. Spawn a fresh `delegate` or send the task to a standing teammate, as the workflow skill's Subagents section says. Reads the `workflow` skill's `SKILL.md` in full before any work, including its inline Principles index. Substituting a general-purpose subagent skips that read and drifts.
 ---
 
 # Delegate
