@@ -25,6 +25,7 @@ import uuid
 
 EFFORTS = ["low", "medium", "high", "xhigh"]
 BUDGETS = {"unlimited": "xhigh", "large": "xhigh", "medium": "high", "small": "medium"}
+TEAM_ROLES = {"feature_refactoring", "bug_fix", "perf_issue", "hillclimb", "hardest_tasks", "delegate"}
 # A delegate's question goes to the lead that started it, which owns the delegate finishing and answers it.
 ASK_WAIT = 600
 LIMIT = re.compile(r"usage limit|rate limit|limit reached|quota|too many requests|\b429\b", re.I)
@@ -158,6 +159,8 @@ def codex_transcript(_session, nonce, started, settled=True):
             payload = event.get("payload", {})
             if not isinstance(payload, dict):
                 continue
+            if event.get("type") == "session_meta" and payload.get("parent_thread_id"):
+                break
             if (event.get("type") == "response_item" and payload.get("type") == "message"
                     and payload.get("role") == "user" and has_turn_marker(payload.get("content", []), marker)):
                 matched, usage = True, None
@@ -345,6 +348,19 @@ def hc(*args):
 
 def herdr_available():
     return os.environ.get("HC_TERMINAL_ID") and os.environ.get("AW_HERDR") != "0" and shutil.which("hc")
+
+
+def team_mode(args, seats, pool, herdr) -> str | None:
+    if args.teammate is not None:
+        return args.teammate or args.role
+    if (not herdr or args.role not in TEAM_ROLES or pool or len(seats) != 1
+            or args.fresh or args.read_only or args.all or args.index is not None
+            or args.resolve or args.dismiss is not None):
+        return None
+    provider = seats[0]["provider"]
+    if provider == "inherit" or PROVIDERS[provider].get("herdr"):
+        return args.role
+    return None
 
 
 def find_teammate(name, cwd):
@@ -653,6 +669,8 @@ def run_role(args, registry, seats, pool, teammate=None, existing=None):
 
 
 def run_teammate(args, registry, seats, name):
+    busy_hint = ("Wait for it, pass --teammate <other-name> for work that does not write the same files, "
+                 "or pass --fresh for a one-shot run.")
     path = team_log_path(name, args.cd)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
@@ -661,12 +679,12 @@ def run_teammate(args, registry, seats, name):
         except BlockingIOError:
             terminal = find_teammate(name, args.cd)
             suffix = f" in {terminal['address']}" if terminal else ""
-            sys.exit(f"aw-run: teammate {name}{suffix} already has a turn in progress")
+            sys.exit(f"aw-run: teammate {name}{suffix} already has a turn in progress. {busy_hint}")
         existing = find_teammate(name, args.cd)
         if existing:
             status = (existing.get("status") or {}).get("state")
             if status not in ("idle", "done"):
-                sys.exit(f"aw-run: teammate {name} in {existing['address']} is {status or 'not ready'}")
+                sys.exit(f"aw-run: teammate {name} in {existing['address']} is {status or 'not ready'}. {busy_hint}")
         run_role(args, registry, seats, False, name, existing)
 
 
@@ -702,32 +720,32 @@ def main():
                       help="send a turn to a standing Herdr teammate (default name: role)")
     team.add_argument("--dismiss", nargs="?", const="", metavar="NAME",
                       help="kill and remove a standing Herdr teammate (default name: role)")
+    team.add_argument("--fresh", action="store_true", help="run a one-shot instead of using a standing teammate")
     parser.add_argument("--no-fallback", action="store_true", help="fail instead of switching to a fallback")
     args = parser.parse_args()
-    teammate = (args.teammate or args.role) if args.teammate is not None else None
-    if teammate is not None or args.dismiss is not None:
+    if args.teammate is not None or args.dismiss is not None:
         if args.resolve:
             sys.exit("aw-run: --resolve cannot be used with --teammate or --dismiss")
-        name = teammate if teammate is not None else args.dismiss or args.role
+        name = args.teammate or args.dismiss or args.role
         if not name or any(char in name for char in "/\r\n"):
             sys.exit("aw-run: teammate name must be a single filename component on one line")
-        args.cd = args.cd.resolve()
         if args.dismiss is not None:
             try:
-                dismiss_teammate(name, args.cd)
+                dismiss_teammate(name, args.cd.resolve())
             except (OSError, RuntimeError) as error:
                 sys.exit(f"aw-run: {error}")
             return
         if args.all:
             sys.exit("aw-run: --teammate cannot be used with --all")
-        if not herdr_available():
-            sys.exit("aw-run: --teammate requires Herdr (HC_TERMINAL_ID and hc, with AW_HERDR enabled)")
+    herdr = herdr_available()
+    if args.teammate is not None and not herdr:
+        sys.exit("aw-run: --teammate requires Herdr (HC_TERMINAL_ID and hc, with AW_HERDR enabled)")
     registry = load()
     seats, pool = resolve(registry, args.role, args.shift)
     if args.resolve:
         print(json.dumps({"pool": seats} if pool else seats if len(seats) > 1 else seats[0]))
         return
-    if teammate:
+    if args.teammate is not None:
         if pool:
             sys.exit("aw-run: --teammate cannot be used with a pool role")
         if len(seats) > 1 and args.index is None:
@@ -737,6 +755,9 @@ def main():
             provider = seats[index]["provider"]
             if provider != "inherit" and not PROVIDERS[provider].get("herdr"):
                 sys.exit(f"aw-run: --teammate is unavailable for {provider}")
+    teammate = team_mode(args, seats, pool, herdr)
+    if teammate is not None:
+        args.cd = args.cd.resolve()
         try:
             run_teammate(args, registry, seats, teammate)
         except (OSError, RuntimeError) as error:

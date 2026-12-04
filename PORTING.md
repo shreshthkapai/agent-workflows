@@ -50,7 +50,7 @@ The workflow is manual by default, as upstream's `poteto-mode` is, and `aw skill
 - `how` runs its one explainer on the `judgment_prose` role, because every Claude Code spawn here needs a role. Upstream runs it on the parent's model.
 - `worker.md` says the sources a kickoff or the `aw-check` hook names are part of the bar, so a worker's "add no check above the bar" never skips the source lookup.
 - The `hardest_tasks` role stands where upstream's Fable 5.2 exception stands, with the same rule for when it runs. Upstream's Opus, Fable, and Gemini defaults are not taken, and `aw-run` caps effort at `xhigh` as upstream does.
-- Standing teammates, `aw-run --teammate`, and the workflow's Subagents section that runs a playbook's code role as one. Upstream gives every fix round and follow-up to a fresh subagent. Here a lead's brief named inputs it had never run, its one-shot delegate could only stop and report, and each of three mistakes cost a full run. A teammate asks and carries on in the same session. Review, verification, and panels still run fresh.
+- Standing teammates, `aw-run --teammate`, on by default for the code roles inside Herdr, and the workflow's Subagents section, the Feature and Autopilot-full playbooks, and `delegate`, which run a code role as one. Upstream gives every fix round and follow-up to a fresh subagent. Here a lead's brief named inputs it had never run, its one-shot delegate could only stop and report, and each of three mistakes cost a full run. A teammate asks and carries on in the same session. Review, verification, and panels still run fresh.
 
 ## Removed
 

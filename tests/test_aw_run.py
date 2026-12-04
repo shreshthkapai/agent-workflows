@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 BIN = Path(__file__).resolve().parents[1] / "bin" / "aw-run"
@@ -16,6 +17,35 @@ loader.exec_module(aw_run)
 SESSION = "11111111-2222-3333-4444-555555555555"
 FIRST = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 SECOND = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+
+
+class TeamMode(unittest.TestCase):
+    def mode(self, *, providers=("codex",), pool=False, herdr=True, **flags):
+        defaults = dict(role="feature_refactoring", teammate=None, dismiss=None, fresh=False,
+                        read_only=False, all=False, index=None, resolve=False)
+        args = SimpleNamespace(**(defaults | flags))
+        seats = [{"provider": provider} for provider in providers]
+        return aw_run.team_mode(args, seats, pool, herdr)
+
+    def test_code_role_uses_its_name_in_herdr(self):
+        for provider in ("codex", "claude", "inherit"):
+            with self.subTest(provider=provider):
+                self.assertEqual(self.mode(providers=(provider,)), "feature_refactoring")
+
+    def test_ineligible_calls_run_one_shot(self):
+        for options in (
+            {"fresh": True}, {"read_only": True}, {"herdr": False}, {"pool": True},
+            {"role": "judgment_prose"}, {"all": True}, {"index": 0}, {"resolve": True},
+            {"dismiss": ""}, {"providers": ("codex", "claude")}, {"providers": ("grok",)},
+        ):
+            with self.subTest(**options):
+                self.assertIsNone(self.mode(**options))
+
+    def test_an_explicit_teammate_name_wins(self):
+        self.assertEqual(self.mode(teammate="second-builder"), "second-builder")
+
+    def test_explicit_teammate_without_a_name_uses_the_role(self):
+        self.assertEqual(self.mode(role="judgment_prose", teammate=""), "judgment_prose")
 
 
 def assistant(message_id, stop_reason, *blocks):
@@ -99,6 +129,23 @@ class CodexTranscript(unittest.TestCase):
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
             with patch.dict(os.environ, {"CODEX_HOME": home}):
                 return aw_run.codex_transcript(SESSION, nonce, 0)[0]
+
+    def test_a_child_thread_cannot_answer_for_its_parent(self):
+        parent_meta = {"type": "session_meta", "payload": {"id": SESSION}}
+        child_meta = {"type": "session_meta", "payload": {"parent_thread_id": SESSION}}
+        with tempfile.TemporaryDirectory() as home:
+            sessions = Path(home) / "sessions"
+            sessions.mkdir()
+            parent = sessions / "rollout-parent.jsonl"
+            child = sessions / "rollout-child.jsonl"
+            parent.write_text("".join(json.dumps(row) + "\n" for row in [parent_meta, *CODEX_FIRST]))
+            child_rows = [child_meta, CODEX_FIRST[0], codex_completed("reviewer response")]
+            child.write_text("".join(json.dumps(row) + "\n" for row in child_rows))
+            with patch.dict(os.environ, {"CODEX_HOME": home}):
+                for first, second in ((child, parent), (parent, child)):
+                    with self.subTest(first=first.name), patch.object(Path, "glob", return_value=iter((first, second))):
+                        answer, _ = aw_run.codex_transcript(SESSION, FIRST, 0)
+                        self.assertEqual(answer, "ALPHA")
 
     def test_an_open_follow_up_turn_has_no_answer(self):
         self.assertEqual(self.read(CODEX_FIRST, SECOND), "")
