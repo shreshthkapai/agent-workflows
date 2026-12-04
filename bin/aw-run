@@ -395,7 +395,8 @@ def hc_launch(name, cwd, command, labels=None):
         space = lead["labels"].get("herdr.space")
         placement = ["--no-parent"] if space else ["--outlive-parent"]
         if space:
-            labels = {**labels, "herdr.space": space, "herdr.tab": labels["aw.team"]}
+            # One tab per teammate and folder, so parallel owners in their own worktrees do not share a tab.
+            labels = {**labels, "herdr.space": space, "herdr.tab": f"{labels['aw.team']}-{Path(cwd).name}"}
         for key, value in labels.items():
             placement.extend(["--label", f"{key}={value}"])
     return hc("run", "--bg", *placement, "--no-notify", "--name", name, "--cwd", str(cwd), "--json", "--", *command)["address"]
