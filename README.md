@@ -96,7 +96,7 @@ A standing teammate in an overridden folder must use a provider listed in that r
 
 ### Use Antigravity as the main session
 
-Install Antigravity 1.6.1 and sign in with `agy login`. Install the workflow with `aw install --runtime antigravity`, then start Neon at medium effort with `agy --model gemini-4-neon --effort medium --mode auto`.
+Install Antigravity 1.6.1 and sign in with `agy login`. Install the workflow with `aw install --runtime antigravity`. Set `"agentMode": "accept-edits"` and add `"command(*)"` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`, then start Neon at high effort with `agy --model gemini-4-neon --effort high --mode accept-edits` (or plain `agy`). `--mode auto` forces Antigravity's terminal sandbox on. That sandbox blocks `~/.config/agent-workflows` and Herdr's `hc` socket.
 
 Use `aw models set` to assign `neon:high` to coding roles, `helium:high` to routine work, and `opus-agy:high` to reviews, judgment, and the hardest tasks. Use `helium:low` for lookups. The registry's `max_effort` caps each model after applying shifts and on fallback. Opus 5.5 on Antigravity supports up to `high`.
 
@@ -154,6 +154,7 @@ In Claude Code with the workflow always on, the Agent tool is off, so every suba
 - `--shift -2` lowers effort two steps for routine work, and `--shift 1` raises it one step for the hardest work.
 - `--read-only` lets a Claude seat read your home folder and `/tmp` and run read-only shell commands, with every write tool turned off. Codex and Grok run in their read-only sandboxes. Antigravity requires Bubblewrap (`bwrap`) and a fresh session. It mounts the filesystem read-only and keeps `~/.gemini/antigravity-cli` writable for CLI state, with an existing `settings.json` mounted read-only.
 - Writable Codex jobs enable network access within the `workspace-write` sandbox, including localhost servers and browser checks.
+- Writable Antigravity children use `--mode accept-edits` and turn off the terminal sandbox. They merge `read_file(*)` and `command(*)` into your `permissions` from `~/.gemini/antigravity-cli/settings.json` and preserve your `deny` and `ask` rules. `hc`, `aw`, and `aw-run` then run without sandbox failures. `--read-only` keeps `bwrap` and `--mode auto`.
 - No CLI runs with a permission or sandbox bypass flag.
 - `aw-run` appends each call to `~/.local/state/agent-workflows/runs.jsonl` with its role, provider, model, effort, duration, and token usage.
 

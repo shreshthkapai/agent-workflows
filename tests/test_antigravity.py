@@ -122,6 +122,88 @@ print(json.dumps({"status": "SUCCESS", "response": Path(prompt[1]).read_text()[-
         self.assertFalse((self.home / "ran-agy").exists())
         self.assertFalse((self.home / "ran-hc").exists())
 
+    def test_writable_run_merges_permissions_and_disables_terminal_sandbox(self):
+        settings_path = self.home / ".gemini/antigravity-cli/settings.json"
+        settings_path.parent.mkdir(parents=True)
+        settings_path.write_text(json.dumps({
+            "permissions": {
+                "allow": ["read_file(*)", "custom_tool(*)"],
+                "deny": ["command(rm -rf *)"],
+                "ask": ["command(git push*)"],
+                "defaultMode": "ask",
+            },
+            "unrelated": True,
+        }))
+        self.fake("agy", """
+import json, sys
+print(json.dumps({"status": "SUCCESS", "response": json.dumps(sys.argv[1:])}))
+""")
+        result = self.cli("aw-run", "bug_fix", "--lead", stdin="Edit a file")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = json.loads(result.stdout)
+        self.assertEqual(argv[argv.index("--mode") + 1], "accept-edits")
+        self.assertEqual(argv[argv.index("--add-dir") + 1], str(self.home / ".local/state/agent-workflows/team"))
+        self.assertIn("--no-server", argv)
+        passed = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(passed, {
+            "permissions": {
+                "allow": ["read_file(*)", "custom_tool(*)", "command(*)"],
+                "deny": ["command(rm -rf *)"],
+                "ask": ["command(git push*)"],
+                "defaultMode": "ask",
+            },
+            "enableTerminalSandbox": False,
+        })
+
+    def test_read_only_run_keeps_auto_mode_and_merges_permissions(self):
+        settings_path = self.home / ".gemini/antigravity-cli/settings.json"
+        settings_path.parent.mkdir(parents=True)
+        settings_path.write_text(json.dumps({
+            "permissions": {
+                "allow": ["custom_tool(*)"],
+                "deny": ["command(rm -rf *)"],
+                "ask": ["command(git push*)"],
+            }
+        }))
+        self.fake("bwrap", """
+import os, sys
+from pathlib import Path
+separator = sys.argv.index("--")
+Path("bwrap-args").write_text("\\n".join(sys.argv[1:separator]))
+args = sys.argv[separator + 1:]
+os.execvp(args[0], args)
+""")
+        self.fake("agy", """
+import json, sys
+print(json.dumps({"status": "SUCCESS", "response": json.dumps(sys.argv[1:])}))
+""")
+        result = self.cli("aw-run", "hardest_tasks", "--read-only", "--lead", stdin="Review the diff")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.home / "bwrap-args").is_file())
+        argv = json.loads(result.stdout)
+        self.assertEqual(argv[argv.index("--mode") + 1], "auto")
+        self.assertEqual(argv.count("--no-server"), 1)
+        self.assertNotIn("--add-dir", argv)
+        passed = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(passed, {
+            "permissions": {
+                "allow": ["custom_tool(*)", "read_file(*)"],
+                "deny": ["command(rm -rf *)"],
+                "ask": ["command(git push*)"],
+            }
+        })
+        self.assertNotIn("command(*)", passed["permissions"]["allow"])
+        self.assertNotIn("enableTerminalSandbox", passed)
+
+        for raw in ("[]", "{invalid"):
+            with self.subTest(settings=raw):
+                settings_path.write_text(raw)
+                fallback = self.cli("aw-run", "hardest_tasks", "--read-only", "--lead", stdin="Review the diff")
+                self.assertEqual(fallback.returncode, 0, fallback.stderr)
+                fallback_argv = json.loads(fallback.stdout)
+                self.assertEqual(json.loads(fallback_argv[fallback_argv.index("--settings") + 1]),
+                                 {"permissions": {"allow": ["read_file(*)"]}})
+
     def test_gate_denies_then_allows_one_retry_in_the_same_conversation(self):
         payload = {"hookEventName": "PreToolUse", "conversationId": CONVERSATION, "toolCall": {
             "name": "run_command", "args": {"CommandLine": "git push origin nightly"},

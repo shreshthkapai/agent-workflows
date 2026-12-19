@@ -251,11 +251,34 @@ def antigravity_brief(brief, agent):
     return DELEGATE + instructions + "\n---\n\n" + brief
 
 
+def antigravity_settings(extra_allow, disable_sandbox=False):
+    settings_path = AGY_STATE / "settings.json"
+    try:
+        existing = json_or(settings_path.read_text(), {}) if settings_path.is_file() else {}
+    except (OSError, UnicodeDecodeError):
+        existing = {}
+    if not isinstance(existing, dict):
+        existing = {}
+    raw_permissions = existing.get("permissions")
+    permissions = dict(raw_permissions) if isinstance(raw_permissions, dict) else {}
+    raw_allow = permissions.get("allow")
+    allow = list(raw_allow) if isinstance(raw_allow, list) else []
+    for rule in extra_allow:
+        if rule not in allow:
+            allow.append(rule)
+    permissions["allow"] = allow
+    payload = {"permissions": permissions}
+    if disable_sandbox:
+        payload["enableTerminalSandbox"] = False
+    return json.dumps(payload, separators=(",", ":"))
+
+
 def antigravity_interactive(choice, read_only, cwd, session):
-    command = ["agy", "--model", choice["model"], "--effort", choice["effort"], "--mode", "auto"]
+    command = ["agy", "--model", choice["model"], "--effort", choice["effort"]]
     if not read_only:
         # agy asks before it writes outside its workspace, and a teammate keeps its log there.
-        return [*command, "--add-dir", str(LOG.parent / "team")]
+        return [*command, "--mode", "accept-edits", "--add-dir", str(LOG.parent / "team"),
+                "--settings", antigravity_settings(("read_file(*)", "command(*)"), disable_sandbox=True)]
     bwrap = shutil.which("bwrap")
     if not bwrap:
         sys.exit("aw-run: read-only Antigravity requires bwrap (Bubblewrap) on PATH")
@@ -263,7 +286,7 @@ def antigravity_interactive(choice, read_only, cwd, session):
     return [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--ro-bind", "/", "/",
             "--dev", "/dev", "--proc", "/proc", "--bind", str(AGY_STATE), str(AGY_STATE),
             "--ro-bind-try", str(settings), str(settings), "--",
-            *command, "--no-server", "--settings", '{"permissions":{"allow":["read_file(*)"]}}']
+            *command, "--mode", "auto", "--no-server", "--settings", antigravity_settings(("read_file(*)",))]
 
 
 def antigravity_command(choice, read_only, cwd, files):
