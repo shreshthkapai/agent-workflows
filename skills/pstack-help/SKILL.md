@@ -35,7 +35,7 @@ When the model registry is missing or still the default and it matters, ask whet
 
 ## Get set up
 
-1. Install with this package's `install.py`. It installs into every CLI it finds among Claude Code, Codex, and Grok, and puts `aw` on the `PATH`.
+1. Install with this package's `install.py`. It installs into every CLI it finds among Claude Code, Codex, Grok, and Antigravity, and puts `aw` on the `PATH`.
 2. Run [`/setup-pstack`](../setup-pstack/SKILL.md). It asks for a reasoning budget, maps a model to each role, and writes the model registry. The registry applies from the next spawn. Then it offers once each to generate a verification skill and a formal verification skill for the project, unless the project already has one.
 3. Start a real task with a goal and a check that can pass or fail. Type `/workflow` (`$workflow` in Codex) before it, or run `aw skills always workflow` once so every session loads the workflow.
 
@@ -43,13 +43,13 @@ Installing changes nothing until a skill runs. Auto skills load on their own whe
 
 If cost is the worry, say where the tokens go and how to spend fewer. pstack spends extra tokens on subagents and review panels. Rerun `/setup-pstack` and pick a smaller budget or cheaper models, or change one role with `aw models set ROLE model:effort`. `aw limits` shows how much of each plan is left. A role set to `inherit` runs on the session's model, which saves tokens when the session runs on a cheaper model. Each model's `provider` decides which subscription pays, so moving a busy role to the other provider spreads the load. A shorter panel list runs fewer subagents, one for each entry. Ask for a lighter pass when a task doesn't need the full playbook.
 
-This is pstack ported from Cursor to Claude Code, Codex, and Grok. The workflow skill and skills such as `/how` and `/teach` spawn subagents with per-role models through `aw-run`, or natively in Codex and Grok for that CLI's own models. Codex invokes each skill as `$name` instead of `/name`. Custom Modes are a Cursor feature, and `/loop` exists in Claude Code and Grok but not in Codex.
+This is pstack ported from Cursor to Claude Code, Codex, Grok, and Antigravity. The workflow skill and skills such as `/how` and `/teach` spawn subagents with per-role models through `aw-run`, or natively in Codex and Grok for that CLI's own models. Antigravity leads use `aw-run` for every role. Codex invokes each skill as `$name` instead of `/name`. Custom Modes are a Cursor feature, and `/loop` exists in Claude Code and Grok but not in Codex.
 
 ## Start a task
 
 The workflow skill matches the task to a playbook, copies the playbook's steps into the todo list, and runs the other skills as the steps need them. A good prompt states the goal and how to tell it's done. It doesn't list skills, because a hand-written sequence tends to drop or reorder steps the playbook would keep. Read [`references/prompting.md`](references/prompting.md) before you help word one. [Guide page 2](https://github.com/cursor/plugins/blob/main/pstack/docs/guide/02-poteto-mode.md) has examples.
 
-`aw skills always workflow` imports the workflow skill into the CLI's global instructions (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, or `~/.grok/AGENTS.md`), so it applies to every session and does not fade. Without it, `/workflow` at the start of a task loads it for that chat. Mid-chat, "new task" makes it match a fresh playbook. It already uses `delegate` for the subagents its playbook steps spawn. To get the same style from a subagent of your own, spawn the `delegate` agent.
+`aw skills always workflow` imports the workflow skill into the CLI's global instructions (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.grok/AGENTS.md`, or `~/.gemini/config/AGENTS.md`), so it applies to every session and does not fade. Without it, `/workflow` at the start of a task loads it for that chat. Mid-chat, "new task" makes it match a fresh playbook. It already uses `delegate` for the subagents its playbook steps spawn. To get the same style from a subagent of your own, spawn the `delegate` agent.
 
 ## Pick a skill
 
@@ -131,7 +131,7 @@ Principles are one-rule skills that the workflow skill reads and cites in its re
 
 | Symptom | Fix |
 |---|---|
-| The workflow stopped applying | Check that the install's block is still in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, or `~/.grok/AGENTS.md`. |
+| The workflow stopped applying | Check that the install's block is still in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.grok/AGENTS.md`, or `~/.gemini/config/AGENTS.md`. |
 | A question got treated as the next step of the last task | Say "new task", or say the turn doesn't need a playbook. |
 | A new model choice had no effect | Check the role with `aw-run --resolve <role>`. A role set to `inherit` follows the session's model. |
 | Runs cost more than expected | See the cost paragraph under Get set up. |

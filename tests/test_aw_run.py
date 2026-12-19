@@ -28,7 +28,7 @@ class TeamMode(unittest.TestCase):
         return aw_run.team_mode(args, seats, pool, herdr)
 
     def test_code_role_uses_its_name_in_herdr(self):
-        for provider in ("codex", "claude", "inherit"):
+        for provider in ("codex", "claude", "antigravity", "inherit"):
             with self.subTest(provider=provider):
                 self.assertEqual(self.mode(providers=(provider,)), "feature_refactoring")
 
@@ -161,6 +161,37 @@ class CodexTranscript(unittest.TestCase):
         next_turn = {"type": "event_msg", "payload": {"type": "task_started"}}
         rows = CODEX_FIRST + [CODEX_FOLLOW_UP, next_turn, codex_message("user", "try again"), codex_completed("GAMMA")]
         self.assertEqual(self.read(rows, SECOND), "")
+
+
+class AntigravityTranscript(unittest.TestCase):
+    def read(self, rows, nonce=FIRST):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            path = root / "brain" / SESSION / ".system_generated/logs/transcript_full.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            with patch.object(aw_run, "AGY_STATE", root):
+                return aw_run.antigravity_transcript(SESSION, nonce, 0)[0]
+
+    def user(self, nonce):
+        return {"type": "USER_INPUT", "status": "DONE", "content": f"Do the work.\n<!-- aw-run {nonce} -->"}
+
+    def answer(self, content, **fields):
+        return {"type": "PLANNER_RESPONSE", "status": "DONE", "content": content, **fields}
+
+    def test_a_mid_turn_status_line_is_never_the_answer(self):
+        progress = self.answer("Checking the file.", tool_calls=[{"name": "read_file"}])
+        self.assertEqual(self.read([self.user(FIRST), progress, {"type": "GENERIC", "content": "Tool output"}]), "")
+
+    def test_an_open_follow_up_turn_has_no_answer(self):
+        rows = [self.user(FIRST), self.answer("ONE"), self.user(SECOND),
+                {**self.answer("Working."), "status": "RUNNING"}]
+        self.assertEqual(self.read(rows, SECOND), "")
+
+    def test_a_closed_follow_up_turn_returns_its_own_answer(self):
+        rows = [self.user(FIRST), self.answer("ONE"), self.user(SECOND), self.answer("TWO")]
+        self.assertEqual(self.read(rows, FIRST), "ONE")
+        self.assertEqual(self.read(rows, SECOND), "TWO")
 
 
 if __name__ == "__main__":

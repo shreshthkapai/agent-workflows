@@ -6,13 +6,13 @@ disable-model-invocation: true
 
 # Setup pstack
 
-Write `~/.config/agent-workflows/models.toml`, the model registry that sets pstack's model per role. Claude Code, Codex, and Grok all read it, through `aw-run`.
+Write `~/.config/agent-workflows/models.toml`, the model registry that sets pstack's model per role. Claude Code, Codex, Grok, and Antigravity read it through `aw-run`.
 
 ## Steps
 
 ### 1. Detect available models
 
-Detect only for the CLIs on `PATH`. Codex: run `codex debug models` and take the `slug` of each entry with `"visibility": "list"`, with its `supported_reasoning_levels`. Claude Code: the CLI accepts the aliases `opus`, `sonnet`, `haiku`, and `fable`, or a full model name. It has no listing command, so treat those aliases as detected and ask the user to paste any full name they want. Grok: run `grok models` and take each model id it lists. Never write a model you have not confirmed is available. The value `inherit` is always valid even though it is not a detected model.
+Detect only for the CLIs on `PATH`. Codex: run `codex debug models` and take the `slug` of each entry with `"visibility": "list"`, with its `supported_reasoning_levels`. Claude Code: the CLI accepts the aliases `opus`, `sonnet`, `haiku`, and `fable`, or a full model name. It has no listing command, so treat those aliases as detected and ask the user to paste any full name they want. Grok: run `grok models` and take each model id it lists. For Antigravity, run `agy models`. Group entries such as `gemini-4-neon-high` by base ID and record the supported efforts. Use the base ID in `model` and set `max_effort` if the highest listed effort is below `xhigh`. Write only confirmed models. Offer `inherit` only on CLIs that can run it.
 
 ### 2. Load current state
 
@@ -26,15 +26,15 @@ The default role-to-model mapping is the registry shape shown in step 5 below. I
 - `medium — high reasoning`
 - `small — medium reasoning`
 
-**(b) Apply it.** The registry's `budget` sets the starting effort of every role, panel entries included, to `xhigh`, `high`, or `medium`, on the ladder `xhigh` > `high` > `medium` > `low`. No role runs above `xhigh`. An entry may set its own effort and speed as `model:effort` or `model:effort:fast`, which overrides the budget. Only Codex models have a fast tier. `aw-run` applies both. `inherit` does not change.
+**(b) Apply it.** The registry's `budget` sets the starting effort of every role, panel entries included, to `xhigh`, `high`, or `medium`, on the ladder `xhigh` > `high` > `medium` > `low`. No role runs above `xhigh`. An entry may set its own effort and speed as `model:effort` or `model:effort:fast`, which overrides the budget. Only Codex models have a fast tier. `aw-run` caps the effort at the selected model's `max_effort` after shifts and on fallback. `inherit` does not change.
 
-**(c) Show the roles and confirm.** Show every role with its model, provider, and effort at the chosen budget, marking any model not in the detected set as needing a choice. Also list each role step 2 dropped. Ask whether to accept as-is or change specific roles, offering the detected models plus `inherit` (the role runs on the parent session's model) as the options. For panel roles (`arena_runners`, `interrogate_reviewers`) the value is a list, and one subagent runs per entry, `inherit` entries included, so the list length sets the count. `arena_cross_judge_pool` is also a list, but Arena runs one judge. It tries only entries whose provider differs from the parent's, in list order, so order it by preference. An `inherit` entry never judges. `swarm_workers` is the default model for every worker unless a race or comparison assigns another model per arm. A single-model role may instead be a pool, `{ pool = [entries] }`, where each spawn takes the next entry in turn, so repeating an entry sets the ratio. Keep a pool the user set unless they change it. A pool cannot hold `inherit`. Panel roles stay lists, because their skills launch one seat per entry with `--index`.
+**(c) Show the roles and confirm.** Show every role with its model, provider, and effort at the chosen budget, marking any model not in the detected set as needing a choice. Also list each role step 2 dropped. Ask whether to accept as-is or change specific roles, offering the detected models and, where supported, `inherit` (the role runs on the parent session's model) as the options. For panel roles (`arena_runners`, `interrogate_reviewers`) the value is a list, and one subagent runs per entry, `inherit` entries included, so the list length sets the count. `arena_cross_judge_pool` is also a list, but Arena runs one judge. It tries only entries whose provider differs from the parent's, in list order, so order it by preference. An `inherit` entry never judges. `swarm_workers` is the default model for every worker unless a race or comparison assigns another model per arm. A single-model role may instead be a pool, `{ pool = [entries] }`, where each spawn takes the next entry in turn, so repeating an entry sets the ratio. Keep a pool the user set unless they change it. A pool cannot hold `inherit`. Panel roles stay lists, because their skills launch one seat per entry with `--index`.
 
-Each model entry names its `provider`, `claude`, `codex`, or `grok`, and that CLI's subscription pays for every call on it. Show how many roles each provider carries so the user can balance the subscriptions. Each model also names a `fallback` list of models on other providers. `aw-run` resolves a model whose CLI is not installed to the first installed model in that list, and retries down the list when a provider reports a usage limit.
+Each model entry names its `provider` as `claude`, `codex`, `grok`, or `antigravity`, and that CLI's subscription pays for every call on it. Show how many roles each provider carries so the user can balance the subscriptions. Each model also names a `fallback` list of models on other providers. `aw-run` resolves a model whose CLI is not installed to the first installed model in that list, and retries down the list when a provider reports a usage limit.
 
 ### 4. Validate
 
-Every model written must be in the detected set. `inherit` always passes. Each `fallback` must name another model in the registry. If a chosen model is not available, stop and ask again. Then run `aw-run --resolve <role>` for every role and fix any error it prints.
+Every model written must be in the detected set. Use explicit model entries for Antigravity roles. Each `fallback` must name another model in the registry. If a chosen model is not available, stop and ask again. Then run `aw-run --resolve <role>` for every role and fix any error it prints.
 
 ### 5. Write the registry
 
@@ -89,6 +89,8 @@ comment_sicko = "sol"
 delegate = "sol"
 source_check = "haiku:low"
 ```
+
+With Antigravity installed, use the model entries from the shipped registry for `neon`, `helium`, and `opus-agy` when detected. Keep the role defaults above unless the user assigns those models to roles.
 
 ### 6. Confirm
 

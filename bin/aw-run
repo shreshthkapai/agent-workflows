@@ -4,7 +4,7 @@
   aw-run --resolve ROLE              print the role's model(s) as JSON
   aw-run ROLE [options] < brief.md   run the brief headless and print the final message
 
-Works with any mix of Claude Code, Codex, and Grok. A model whose CLI is not installed
+Works with any mix of Claude Code, Codex, Grok, and Antigravity. A model whose CLI is not installed
 resolves to the first installed model in its fallback chain.
 """
 
@@ -28,9 +28,11 @@ BUDGETS = {"unlimited": "xhigh", "large": "xhigh", "medium": "high", "small": "m
 TEAM_ROLES = {"feature_refactoring", "bug_fix", "perf_issue", "hillclimb", "hardest_tasks", "delegate"}
 # A delegate's question goes to the lead that started it, which owns the delegate finishing and answers it.
 ASK_WAIT = 600
-LIMIT = re.compile(r"usage limit|rate limit|limit reached|quota|too many requests|\b429\b", re.I)
+LIMIT = re.compile(r"usage limit|rate limit|limit reached|quota|too many requests|resource[ _]exhausted|\b429\b", re.I)
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "agent-workflows" / "models.toml"
 CODEX_AGENTS = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "agents"
+AGY_STATE = Path.home() / ".gemini" / "antigravity-cli"
+AGY_TRANSCRIPT = ".system_generated/logs/transcript_full.jsonl"
 # The always-on workflow tells every session to run a playbook, so a child must hear it is the lead's delegate.
 DELEGATE = ("You are the delegate of a lead session in another CLI, which started you through `aw-run` to do the task "
             "below and return the result. The lead owns the playbook, the todo list, and every subagent spawn. Do the task "
@@ -239,12 +241,90 @@ def grok_parse(result, files):
     return text, failed, {"usage": data.get("usage"), "cost_usd": data.get("total_cost_usd")}
 
 
+def antigravity_brief(brief, agent):
+    if not agent:
+        return brief
+    path = Path.home() / ".gemini" / "config" / "agents" / f"{agent}.md"
+    if not path.is_file():
+        sys.exit(f"aw-run: no {agent} agent at {path}; run `aw install --runtime antigravity`")
+    instructions = path.read_text().split("\n---\n", 1)[-1].strip()
+    return DELEGATE + instructions + "\n---\n\n" + brief
+
+
+def antigravity_interactive(choice, read_only, cwd, session):
+    command = ["agy", "--model", choice["model"], "--effort", choice["effort"], "--mode", "auto"]
+    if not read_only:
+        # agy asks before it writes outside its workspace, and a teammate keeps its log there.
+        return [*command, "--add-dir", str(LOG.parent / "team")]
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        sys.exit("aw-run: read-only Antigravity requires bwrap (Bubblewrap) on PATH")
+    settings = AGY_STATE / "settings.json"
+    return [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--ro-bind", "/", "/",
+            "--dev", "/dev", "--proc", "/proc", "--bind", str(AGY_STATE), str(AGY_STATE),
+            "--ro-bind-try", str(settings), str(settings), "--",
+            *command, "--no-server", "--settings", '{"permissions":{"allow":["read_file(*)"]}}']
+
+
+def antigravity_command(choice, read_only, cwd, files):
+    prompt = Path(files["prompt"]).read_text()
+    # agy takes the prompt as one argument, which Linux limits to 128 KiB.
+    if len(prompt.encode()) > 100_000:
+        prompt = f"Read {files['prompt']!r} in full and follow the brief in that file."
+    command = antigravity_interactive(choice, read_only, cwd, None)
+    return [*command, *([] if read_only else ["--no-server"]), "--output-format", "json", "-p", prompt]
+
+
+def antigravity_parse(result, files):
+    data = json_or(result.stdout, None)
+    if not isinstance(data, dict):
+        return result.stderr or result.stdout or "aw-run: Antigravity returned no JSON", True, {"usage": None}
+    response = data.get("response") or ""
+    error = data.get("error")
+    failed = result.returncode != 0 or data.get("status") != "SUCCESS" or bool(error) or not response.strip()
+    if failed:
+        denied = [action.get("display_name") or action.get("action", "unknown")
+                  for action in data.get("denied_actions") or []]
+        response = (str(error) if error else response.strip()) or "aw-run: Antigravity returned no response"
+        if denied:
+            response += "; denied actions: " + ", ".join(denied)
+    return response, failed, {"usage": data.get("usage"), "conversation_id": data.get("conversation_id")}
+
+
+def antigravity_transcript(_session, nonce, started, settled=True):
+    marker = f"<!-- aw-run {nonce} -->"
+    for path in (AGY_STATE / "brain").glob(f"*/{AGY_TRANSCRIPT}"):
+        try:
+            if path.stat().st_mtime < started:
+                continue
+            matched, answer, usage = False, "", {}
+            for event in transcript_entries(path):
+                if event.get("type") == "USER_INPUT":
+                    if matched:
+                        break
+                    matched = marker in (event.get("content") or "")
+                elif matched and event.get("type") == "PLANNER_RESPONSE":
+                    complete = event.get("status") == "DONE" and not event.get("tool_calls")
+                    answer = (event.get("content") or "").strip() if complete else ""
+                    for key in ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens"):
+                        if key in event:
+                            usage[key] = usage.get(key, 0) + event[key]
+            if matched:
+                return answer, {"usage": usage or None, "conversation_id": path.parents[2].name}
+        except FileNotFoundError:
+            continue
+    return "", {"usage": None}
+
+
 PROVIDERS = {
     "claude": {"binary": "claude", "command": claude_command, "parse": claude_parse, "stdin": True, "brief": delegate_brief,
                "herdr": {"command": claude_interactive, "transcript": claude_transcript}},
     "codex": {"binary": "codex", "command": codex_command, "parse": codex_parse, "stdin": True, "brief": codex_brief,
               "fast": True, "herdr": {"command": codex_interactive, "transcript": codex_transcript}},
     "grok": {"binary": "grok", "command": grok_command, "parse": grok_parse, "stdin": False, "brief": delegate_brief},
+    "antigravity": {"binary": "agy", "command": antigravity_command, "parse": antigravity_parse, "stdin": False,
+                    "brief": antigravity_brief,
+                    "herdr": {"command": antigravity_interactive, "transcript": antigravity_transcript}},
 }
 
 
@@ -252,17 +332,144 @@ def installed(provider):
     return shutil.which(PROVIDERS[provider]["binary"]) is not None
 
 
-def load():
-    path = Path(os.environ.get("AW_MODELS", CONFIG))
-    if not path.is_file():
-        sys.exit(f"aw-run: no model registry at {path}")
-    registry = tomllib.loads(path.read_text())
-    if registry.get("budget", "large") not in BUDGETS:
-        sys.exit(f"aw-run: budget must be one of {', '.join(BUDGETS)}")
-    for name, entry in registry.get("models", {}).items():
-        if entry.get("provider") not in PROVIDERS:
-            sys.exit(f"aw-run: model {name!r} needs provider = one of {', '.join(PROVIDERS)}")
-    return registry
+def starting_registry():
+    return Path(os.environ.get("AW_MODELS", CONFIG)).expanduser().resolve()
+
+
+def read_registry(path):
+    try:
+        return tomllib.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read model registry {path}: {error}") from error
+
+
+def git_common_dir(cwd):
+    env = {**os.environ, "LC_ALL": "C", "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1"}
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"):
+        env.pop(key, None)
+    try:
+        result = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                cwd=cwd, env=env, capture_output=True, text=True, timeout=5)
+    except PermissionError:  # A directory the user cannot enter holds no project of theirs.
+        return None
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"cannot determine Git common directory for {cwd}: {error}") from error
+    if result.returncode == 0 and result.stdout.strip():
+        return (cwd / result.stdout.rstrip("\n")).resolve(strict=True)
+    if result.stderr.strip() == "fatal: not a git repository (or any of the parent directories): .git":
+        markers = (parent / ".git" for parent in (cwd, *cwd.parents))
+        if not any(marker.is_file() or marker.is_symlink() or (marker / "commondir").is_file() for marker in markers):
+            return None
+    raise ValueError(f"cannot determine Git common directory for {cwd}: {result.stderr.strip()}")
+
+
+def registry_folders(path, entries):
+    if not isinstance(entries, dict):
+        raise ValueError(f"{path}: [folders] must map directories to registry files")
+    folders = {}
+    for directory, target in entries.items():
+        if not directory or not isinstance(target, str) or not target.strip():
+            raise ValueError(f"{path}: [folders] must map directories to registry files")
+        location = (path.parent / Path(directory).expanduser()).resolve()
+        target_path = (path.parent / Path(target).expanduser()).resolve()
+        if location in folders and folders[location] != target_path:
+            raise ValueError(f"{path}: conflicting registries for folder {location}")
+        folders[location] = target_path
+    return folders
+
+
+def match_folder(path, folders, common=None):
+    matches = [folder for folder in folders
+               if path.is_relative_to(folder) or (common is not None and common.is_relative_to(folder))]
+    if matches:
+        depth = max(len(folder.parts) for folder in matches)
+        best = [folder for folder in matches if len(folder.parts) == depth]
+        if len({folders[folder] for folder in best}) > 1:
+            raise ValueError(f"equally specific folder overrides for {path}: {', '.join(map(str, best))}")
+        return best[0]
+    return None
+
+
+def folder_for(location, folders, git_dirs, *, plain_first):
+    path = location.expanduser().resolve()
+    plain = match_folder(path, folders)
+    if plain is not None and plain_first:
+        return plain
+    if not path.exists():
+        return plain
+    directory = path if path.is_dir() else path.parent
+    if directory not in git_dirs:
+        git_dirs[directory] = git_common_dir(directory)
+    common = git_dirs[directory]
+    return match_folder(path, folders, common) if common is not None else plain
+
+
+def load(cwd, *callers, references=None):
+    """Choose the first matching run directory or the single registry shared by the references."""
+    path = starting_registry()
+    registry = read_registry(path)
+    folders = registry_folders(path, registry.get("folders", {}))
+    folder = None
+    if folders:
+        git_dirs = {}
+        if references is None:
+            for directory in dict.fromkeys((cwd, *callers)):
+                folder = folder_for(directory, folders, git_dirs, plain_first=False)
+                if folder is not None:
+                    break
+        else:
+            doubt = None
+            for location in dict.fromkeys((cwd, *references)):
+                try:
+                    match = folder_for(location, folders, git_dirs, plain_first=True)
+                except ValueError as error:
+                    doubt = error
+                    continue
+                if match is None:
+                    continue
+                if folder is not None and folders[folder] != folders[match]:
+                    raise ValueError(f"conflicting folder registries for {folder} and {match}")
+                folder = match
+            # An undecided location matters only when nothing else settled the folder.
+            if doubt and folder is None:
+                raise doubt
+        if folder is not None:
+            path = folders[folder]
+            registry = read_registry(path)
+            if "models" not in registry or "roles" not in registry:
+                raise ValueError(f"invalid folder registry {path}: expected [models] and [roles] tables")
+    validate_registry(registry, path)
+    return path, folder, registry
+
+
+def validate_registry(registry, path):
+    try:
+        budget = registry.get("budget", "large")
+        if not isinstance(budget, str) or budget not in BUDGETS:
+            raise ValueError(f"budget must be one of {', '.join(BUDGETS)}")
+        models = registry.get("models", {})
+        roles = registry.get("roles", {})
+        if not isinstance(models, dict) or not isinstance(roles, dict):
+            raise ValueError("[models] and [roles] must be tables")
+        for name, entry in models.items():
+            if not isinstance(entry, dict) or entry.get("provider") not in tuple(PROVIDERS):
+                raise ValueError(f"model {name!r} needs provider = one of {', '.join(PROVIDERS)}")
+            if not isinstance(entry.get("model"), str) or not entry["model"].strip():
+                raise ValueError(f"model {name!r} needs a model ID")
+            if entry.get("max_effort", "xhigh") not in EFFORTS:
+                raise ValueError(f"model {name!r} max_effort must be one of {', '.join(EFFORTS)}")
+            fallback = fallback_names(entry)
+            if any(not isinstance(model, str) or model not in models for model in fallback):
+                raise ValueError(f"model {name!r} fallback must name models in this registry")
+        for role, value in roles.items():
+            role_seats(registry, role, value)
+    except ValueError as error:
+        raise ValueError(f"invalid model registry {path}: {error}") from error
+
+
+def fallback_names(entry):
+    fallback = entry.get("fallback", [])
+    return fallback if isinstance(fallback, list) else [fallback]
 
 
 def chain(registry, name):
@@ -275,38 +482,50 @@ def chain(registry, name):
         if current not in registry.get("models", {}):
             sys.exit(f"aw-run: unknown model {current!r}")
         order.append(current)
-        fallback = registry["models"][current].get("fallback", [])
-        queue.extend(fallback if isinstance(fallback, list) else [fallback])
+        queue.extend(fallback_names(registry["models"][current]))
     return order
 
 
 def parse_seat(registry, role, value):
     """A role entry is `model`, `model:effort`, or `model:effort:fast`; effort defaults to the budget's."""
+    if not isinstance(value, str):
+        raise ValueError(f"role {role!r} entries must be strings")
     name, *rest = value.split(":")
     effort = rest[0] if rest else BUDGETS[registry.get("budget", "large")]
     speed = rest[1] if len(rest) > 1 else "standard"
     if effort not in EFFORTS or speed not in ("standard", "fast") or len(rest) > 2:
-        sys.exit(f"aw-run: role {role!r} entry {value!r} must be model[:{'|'.join(EFFORTS)}][:fast]")
+        raise ValueError(f"role {role!r} entry {value!r} must be model[:{'|'.join(EFFORTS)}][:fast]")
     if name != "inherit" and name not in registry.get("models", {}):
-        sys.exit(f"aw-run: role {role!r} names unknown model {name!r}")
+        raise ValueError(f"role {role!r} names unknown model {name!r}")
     if speed == "fast" and name != "inherit" and not PROVIDERS[registry["models"][name]["provider"]].get("fast"):
-        sys.exit(f"aw-run: role {role!r} entry {value!r}: only Codex models have a fast tier")
+        raise ValueError(f"role {role!r} entry {value!r}: only Codex models have a fast tier")
     return name, effort, speed
+
+
+def clamp_effort(entry, effort):
+    return EFFORTS[min(EFFORTS.index(effort), EFFORTS.index(entry.get("max_effort", "xhigh")))]
+
+
+def role_seats(registry, role, value):
+    pool = isinstance(value, dict)
+    if pool and (set(value) != {"pool"} or not isinstance(value["pool"], list) or not value["pool"]):
+        raise ValueError(f"role {role!r} table must be {{ pool = [entry, ...] }}")
+    entries = value["pool"] if pool else value if isinstance(value, list) else [value]
+    if not entries:
+        raise ValueError(f"role {role!r} must have at least one entry")
+    seats = [parse_seat(registry, role, entry) for entry in entries]
+    if pool and any(name == "inherit" for name, _, _ in seats):
+        raise ValueError(f"role {role!r} pool cannot hold inherit, because every pool turn runs through aw-run")
+    return seats, pool
 
 
 def resolve(registry, role, shift):
     """The role's seats, and whether they are a pool whose entries take turns."""
     if role not in registry.get("roles", {}):
         sys.exit(f"aw-run: unknown role {role!r}; roles: {', '.join(registry.get('roles', {}))}")
-    value = registry["roles"][role]
-    pool = isinstance(value, dict)
-    if pool and (set(value) != {"pool"} or not isinstance(value["pool"], list) or not value["pool"]):
-        sys.exit(f"aw-run: role {role!r} table must be {{ pool = [entry, ...] }}")
+    entries, pool = role_seats(registry, role, registry["roles"][role])
     seats = []
-    for entry in value["pool"] if pool else value if isinstance(value, list) else [value]:
-        name, effort, speed = parse_seat(registry, role, entry)
-        if pool and name == "inherit":
-            sys.exit(f"aw-run: role {role!r} pool cannot hold inherit, because every pool turn runs through aw-run")
+    for name, effort, speed in entries:
         effort = EFFORTS[min(max(EFFORTS.index(effort) + shift, 0), len(EFFORTS) - 1)]
         if name == "inherit":
             seats.append({"name": "inherit", "provider": "inherit", "model": None, "effort": None})
@@ -315,7 +534,8 @@ def resolve(registry, role, shift):
         if not available:
             sys.exit(f"aw-run: no installed CLI for model {name!r} or its fallbacks")
         entry = registry["models"][available[0]]
-        seat = {"name": available[0], "provider": entry["provider"], "model": entry["model"], "effort": effort,
+        seat = {"name": available[0], "provider": entry["provider"], "model": entry["model"],
+                "effort": clamp_effort(entry, effort), "requested_effort": effort,
                 "speed": speed if PROVIDERS[entry["provider"]].get("fast") else "standard", "fallbacks": available[1:]}
         if available[0] != name:
             seat["substituted_for"] = name
@@ -399,7 +619,9 @@ def hc_launch(name, cwd, command, labels=None):
             labels = {**labels, "herdr.space": space, "herdr.tab": f"{labels['aw.team']}-{Path(cwd).name}"}
         for key, value in labels.items():
             placement.extend(["--label", f"{key}={value}"])
-    return hc("run", "--bg", *placement, "--no-notify", "--name", name, "--cwd", str(cwd), "--json", "--", *command)["address"]
+    return hc("run", "--bg", *placement, "--no-notify", "--name", name, "--cwd", str(cwd), "--json", "--",
+              "env", f"AW_MODELS={starting_registry()}", f"AW_MODEL_FOLDER={os.environ.get('AW_MODEL_FOLDER', '')}",
+              *command)["address"]
 
 
 def hc_wait(address):
@@ -484,7 +706,9 @@ def run_herdr(provider, choice, brief, read_only, cwd, role, seat, session, nonc
             print(f"aw-run: continued teammate {teammate} in {address}", file=sys.stderr)
         else:
             labels = {"aw.team": teammate, "aw.cwd": str(cwd), "aw.session": session,
-                      "aw.provider": choice["provider"]} if teammate else None
+                      "aw.provider": choice["provider"], "aw.registry": str(starting_registry())} if teammate else None
+            if labels and (folder := os.environ.get("AW_MODEL_FOLDER")):
+                labels["aw.folder"] = folder
             try:
                 address = hc_launch(name, cwd, provider["command"](choice, read_only, cwd, session), labels)
                 if teammate:
@@ -520,6 +744,12 @@ def run_herdr(provider, choice, brief, read_only, cwd, role, seat, session, nonc
                 if text:
                     break
                 time.sleep(0.5)
+                # A CLI can look idle between a startup question and the brief, then go back to work.
+                if (hc("get", address, "--json").get("status") or {}).get("state") in ("working", "blocked"):
+                    break
+            if not text and attempt < 59:
+                result = hc_wait(address)
+                continue
             failed = reason != "status" or status not in ("idle", "done") or not text
             limited = failed and bool(LIMIT.search(text + hc_screen(address)))
             if not text:
@@ -547,6 +777,8 @@ def run(choice, brief, read_only, cwd, role, seat, teammate=None, existing=None)
         if read_only and choice["provider"] == "claude":
             brief = READ_ONLY_NOTE + brief
         session = str(uuid.uuid4())
+    if read_only and teammate and (choice["provider"] == "antigravity" or provider is PROVIDERS["antigravity"]):
+        sys.exit("aw-run: read-only Antigravity requires a fresh session")
     nonce = str(uuid.uuid4())
     herdr_brief = brief + f"\n\n<!-- aw-run {nonce} -->"
     can_send = len(herdr_brief.encode()) <= 100_000
@@ -573,11 +805,11 @@ def run(choice, brief, read_only, cwd, role, seat, teammate=None, existing=None)
                                 capture_output=True, text=True, cwd=cwd)
         text, failed, details = provider["parse"](result, files)
     limited = failed and bool(LIMIT.search(text + result.stdout + result.stderr))
-    outcome = {"exit": result.returncode, "seconds": round(time.monotonic() - started, 1), **details}
+    outcome = {"exit": result.returncode or int(failed), "seconds": round(time.monotonic() - started, 1), **details}
     return (text or result.stderr) if failed else text, failed, limited, outcome
 
 
-def review_pointer(brief, report):
+def review_pointer(brief, report, cwd):
     """The written sources the lead should review this delegate's work against, from `aw-check`, or nothing."""
     if os.environ.get("AW_CHECKING") or not shutil.which("aw-check"):
         return ""
@@ -585,8 +817,8 @@ def review_pointer(brief, report):
         Path(scratch, "brief.md").write_text(brief)
         Path(scratch, "report.md").write_text(report)
         try:
-            found = subprocess.run(["aw-check", "--review", str(Path(scratch, "brief.md")), str(Path(scratch, "report.md"))],
-                                   capture_output=True, text=True, timeout=60).stdout.strip()
+            found = subprocess.run(["aw-check", "--review", str(Path(scratch, "brief.md")), str(Path(scratch, "report.md")),
+                                    str(Path.cwd())], cwd=cwd, capture_output=True, text=True, timeout=60).stdout.strip()
         except subprocess.TimeoutExpired:
             return ""
     return f"\n\n{found}" if found else ""
@@ -626,29 +858,35 @@ def run_panel(args, seats, pool):
     sys.exit(1 if failed else 0)
 
 
-def run_role(args, registry, seats, pool, teammate=None, existing=None):
+def run_role(args, registry, seats, pool, teammate=None, existing=None, folder_registry=None):
     index = args.index or 0
     if not 0 <= index < len(seats):
         sys.exit(f"aw-run: role {args.role!r} has {len(seats)} seat(s)")
-    if seats[index]["provider"] == "inherit" and not os.environ.get("CLAUDECODE"):
-        sys.exit("aw-run: this role inherits the parent model; spawn a native subagent instead")
+    if seats[index]["provider"] == "inherit":
+        if os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+            sys.exit("aw-run: assign an explicit model to this role for Antigravity")
+        if not os.environ.get("CLAUDECODE"):
+            sys.exit("aw-run: this role inherits the parent model; spawn a native subagent instead")
     brief = sys.stdin.read()
     if not brief.strip():
         sys.exit("aw-run: pass the brief on stdin")
     if pool:
-        index = take_turn(args.role, len(seats))
+        key = f"{folder_registry}\0{args.role}" if folder_registry else args.role
+        index = take_turn(key, len(seats))
     seat = seats[index]
     if seat["provider"] == "inherit":
         # Claude Code has no Agent tool, so an inherit seat runs headless on its default model at the session's effort.
         effort = os.environ.get("CLAUDE_EFFORT")
         effort = effort if effort in EFFORTS else BUDGETS[registry.get("budget", "large")]
-        seat = {**seat, "provider": "claude", "effort": EFFORTS[min(max(EFFORTS.index(effort) + args.shift, 0), len(EFFORTS) - 1)],
+        seat = {**seat, "provider": "claude",
+                "requested_effort": EFFORTS[min(max(EFFORTS.index(effort) + args.shift, 0), len(EFFORTS) - 1)],
                 "speed": "standard", "fallbacks": []}
     attempts = [seat["name"]] + ([] if args.no_fallback or existing else seat["fallbacks"])
     for attempt, name in enumerate(attempts):
         entry = seat if name == "inherit" else registry["models"][name]
         fast = seat["speed"] == "fast" and PROVIDERS[entry["provider"]].get("fast")
-        choice = {"provider": entry["provider"], "model": entry["model"], "effort": seat["effort"],
+        choice = {"provider": entry["provider"], "model": entry["model"],
+                  "effort": clamp_effort(entry, seat["requested_effort"]),
                   "speed": "fast" if fast else "standard", "agent": None if args.lead else args.agent}
         text, failed, limited, outcome = run(choice, brief, args.read_only, args.cd, args.role, index, teammate, existing)
         execution = {"provider": existing["labels"]["aw.provider"]} if existing else {
@@ -662,14 +900,14 @@ def run_role(args, registry, seats, pool, teammate=None, existing=None):
         following = registry["models"][attempts[attempt + 1]]
         print(f"aw-run: {entry['provider']} hit a usage limit; retrying on {following['provider']} "
               f"{following['model']}", file=sys.stderr)
-    text += review_pointer(brief, text)
+    text += review_pointer(brief, text, args.cd)
     if args.out:
         args.out.write_text(text)
     print(text)
     sys.exit(1 if failed else 0)
 
 
-def run_teammate(args, registry, seats, name):
+def run_teammate(args, registry, seats, name, folder):
     busy_hint = ("Wait for it, pass --teammate <other-name> for work that does not write the same files, "
                  "or pass --fresh for a one-shot run.")
     path = team_log_path(name, args.cd)
@@ -683,6 +921,19 @@ def run_teammate(args, registry, seats, name):
             sys.exit(f"aw-run: teammate {name}{suffix} already has a turn in progress. {busy_hint}")
         existing = find_teammate(name, args.cd)
         if existing:
+            labels = existing["labels"]
+            provider = labels.get("aw.provider")
+            if provider not in {entry["provider"] for entry in registry["models"].values()}:
+                sys.exit(f"aw-run: teammate {name} in {existing['address']} uses {provider or 'an unknown provider'}, "
+                         "which is outside the active model registry. Dismiss it or run with --fresh.")
+            teammate_registry = labels.get("aw.registry")
+            if (folder is not None or teammate_registry) and teammate_registry != os.environ["AW_MODELS"]:
+                reason = "a different" if teammate_registry else "an unknown"
+                sys.exit(f"aw-run: teammate {name} in {existing['address']} uses {reason} starting model registry. "
+                         "Dismiss it or run with --fresh.")
+            if folder is not None and not args.cd.is_relative_to(folder) and labels.get("aw.folder") != str(folder):
+                sys.exit(f"aw-run: teammate {name} in {existing['address']} started outside the current folder scope. "
+                         "Dismiss it or run with --fresh.")
             status = (existing.get("status") or {}).get("state")
             if status not in ("idle", "done"):
                 sys.exit(f"aw-run: teammate {name} in {existing['address']} is {status or 'not ready'}. {busy_hint}")
@@ -710,7 +961,7 @@ def main():
     parser.add_argument("--all", action="store_true",
                         help="run every panel seat at once on the same brief; --out names a folder for their answers")
     parser.add_argument("--shift", type=int, default=0, help="effort steps from the budget level, e.g. -2 or 1")
-    parser.add_argument("--read-only", action="store_true", help="read anywhere, write nothing (Claude: dontAsk with home and /tmp readable; Codex and Grok: read-only sandbox)")
+    parser.add_argument("--read-only", action="store_true", help="run with read-only tools (Antigravity requires bwrap)")
     parser.add_argument("--cd", type=Path, default=Path.cwd(), help="working directory for the run")
     parser.add_argument("--out", type=Path, help="also write the final message here")
     child = parser.add_mutually_exclusive_group()
@@ -741,9 +992,21 @@ def main():
     herdr = herdr_available()
     if args.teammate is not None and not herdr:
         sys.exit("aw-run: --teammate requires Herdr (HC_TERMINAL_ID and hc, with AW_HERDR enabled)")
-    registry = load()
+    try:
+        args.cd = args.cd.expanduser().resolve(strict=True)
+        if not args.cd.is_dir():
+            raise ValueError(f"working directory is not a directory: {args.cd}")
+        os.environ["AW_MODELS"] = str(starting_registry())
+        inherited = os.environ.get("AW_MODEL_FOLDER")
+        callers = (Path.cwd(), Path(inherited)) if inherited else (Path.cwd(),)
+        path, folder, registry = load(args.cd, *callers)
+    except (OSError, ValueError, RuntimeError) as error:
+        sys.exit(f"aw-run: {error}")
+    os.environ["AW_MODEL_FOLDER"] = str(folder) if folder is not None else ""
     seats, pool = resolve(registry, args.role, args.shift)
     if args.resolve:
+        for seat in seats:
+            seat.pop("requested_effort", None)
         print(json.dumps({"pool": seats} if pool else seats if len(seats) > 1 else seats[0]))
         return
     if args.teammate is not None:
@@ -758,9 +1021,8 @@ def main():
                 sys.exit(f"aw-run: --teammate is unavailable for {provider}")
     teammate = team_mode(args, seats, pool, herdr)
     if teammate is not None:
-        args.cd = args.cd.resolve()
         try:
-            run_teammate(args, registry, seats, teammate)
+            run_teammate(args, registry, seats, teammate, folder)
         except (OSError, RuntimeError) as error:
             sys.exit(f"aw-run: {error}")
         return
@@ -769,7 +1031,7 @@ def main():
     if args.all:
         run_panel(args, seats, pool)
         return
-    run_role(args, registry, seats, pool)
+    run_role(args, registry, seats, pool, folder_registry=path if folder is not None else None)
 
 
 if __name__ == "__main__":

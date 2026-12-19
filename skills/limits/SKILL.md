@@ -1,6 +1,6 @@
 ---
 name: limits
-description: Shows the live plan usage limits of Claude Code and Codex, and points to Grok's own view when Grok is installed.
+description: Shows the live plan usage limits of Claude Code, Codex, and Antigravity, and points to Grok's own view when Grok is installed.
 disable-model-invocation: true
 ---
 

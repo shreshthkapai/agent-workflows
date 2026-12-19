@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""PreToolUse hook for Claude Code, Codex, and Grok on shell commands.
+"""PreToolUse hook for Claude Code, Codex, Grok, and Antigravity on shell commands.
 
 Stops the first try of a command that sends work off this machine (git push, a PR, a release, a publish or deploy)
 and tells the agent to run the workflow's approved check. The same command, retried in the same session within
-RETRY_SECONDS, runs once. Any error lets the command run.
+RETRY_SECONDS, runs once.
 """
 
 import hashlib
@@ -118,15 +118,27 @@ def first_try(session, command):
 
 def main():
     event = json.load(sys.stdin)
-    command = (event.get("tool_input") or event.get("toolInput") or {}).get("command", "")
-    if not isinstance(command, str) or not any(map(sends_out, commands(command))):
-        return 0
-    session = event.get("session_id") or event.get("sessionId") or os.environ.get("GROK_SESSION_ID", "")
-    if not first_try(session, command.strip()):
-        return 0
-    print(json.dumps({"decision": "deny", "reason": REASON}))
-    print(REASON, file=sys.stderr)
-    return 2
+    agy = "toolCall" in event
+    if agy:
+        command = (event.get("toolCall", {}).get("args") or {}).get("CommandLine", "")
+        session = event.get("conversationId", "")
+    else:
+        command = (event.get("tool_input") or event.get("toolInput") or {}).get("command", "")
+        session = event.get("session_id") or event.get("sessionId") or os.environ.get("GROK_SESSION_ID", "")
+    reason = ""
+    try:
+        if isinstance(command, str) and any(map(sends_out, commands(command))) and first_try(session, command.strip()):
+            reason = REASON
+    except OSError:
+        if not agy:
+            raise
+        reason = "Cannot record an outgoing command in the gate state."
+    if reason or agy:
+        print(json.dumps({"decision": "deny", "reason": reason} if reason else {}))
+    if reason and not agy:
+        print(reason, file=sys.stderr)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

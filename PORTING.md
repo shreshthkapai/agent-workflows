@@ -1,36 +1,36 @@
-# Porting pstack to Claude Code, Codex, and Grok
+# Porting pstack to Claude Code, Codex, Grok, and Antigravity
 
 The skills are [pstack](https://github.com/cursor/plugins/tree/main/pstack) verbatim, except where a passage needs Cursor. Commit `22880ab` imports upstream unchanged, so `git diff 22880ab -- skills agents` is the full list of porting edits. Commit `c411450` re-imports the skills that changed up to cursor/plugins@d457567, without the skills upstream added, so diff those skills against `c411450` instead. Commit `39ae9f0` imports the formal verification skills and the `setup-pstack` and `poteto-help` changes that point at them, from the same upstream commit, so diff those files against `39ae9f0`. Commit `e866788` imports every skill and agent file that changed up to cursor/plugins@bf0c7cd, with the `statechart` and `ketchup-video` skills upstream added, so diff those files against `e866788`. Commit `36b337b` imports every skill and agent file that changed up to cursor/plugins@b7b93c3, with the `reframe` skill and the workflow's `worker.md`, and deletes the Orchestrate playbook, so diff those files against `36b337b`. Commit `10f6faa` imports the Eval playbook, `poteto-help` and its recipes, and `statechart` with its Lean 4 mode up to cursor/plugins@8b41f68, with the `no-prose` skill, so diff those files against `10f6faa`. Re-sync the same way: import upstream verbatim in one commit, then reapply these rules in the next.
 
 ## Rule
 
-Keep every sentence that works in a terminal CLI. Change a passage only when it names a Cursor tool, path, product, model slug, or UI. Make the smallest edit that works in Claude Code, Codex, and Grok. Do not condense, soften, or restyle anything else. Keep upstream's voice: short declarative sentences, no long dashes, no mid-sentence colons.
+Keep every sentence that works in a terminal CLI. Change a passage only when it names a Cursor tool, path, product, model slug, or UI. Make the smallest edit that works in Claude Code, Codex, Grok, and Antigravity. Do not condense, soften, or restyle anything else. Keep upstream's voice: short declarative sentences, no long dashes, no mid-sentence colons.
 
 ## Substitutions
 
 | Upstream (Cursor) | Port |
 | --- | --- |
-| `Task` tool, `Task` call, Task spawn | subagent, spawn a subagent. `aw-run` in Claude Code, and in Codex or Grok the native tool for that CLI's models and `aw-run` for another provider, per the Subagents section of **workflow** |
+| `Task` tool, `Task` call, Task spawn | subagent, spawn a subagent. `aw-run` in Claude Code and Antigravity, and in Codex or Grok the native tool for that CLI's models and `aw-run` for another provider, per the Subagents section of **workflow** |
 | `run_in_background: true` | in the background |
 | `subagent_type: generalPurpose` | a general-purpose subagent |
 | `subagent_type: "poteto-agent"` | the `delegate` agent |
 | readonly subagent | read-only subagent (`aw-run --read-only`, or a native read-only agent) |
 | `environment: "cloud"`, cloud workers, `cloud_base_branch` | a local git worktree per worker, created from the named branch |
-| Model slugs (`grok-*`, `claude-opus-*`, `composer-*`) and model families | the role's model from `aw-run --resolve <role>`. Families are providers: `claude`, `codex`, and `grok` |
+| Model slugs (`grok-*`, `claude-opus-*`, `composer-*`) and model families | the role's model from `aw-run --resolve <role>`. Families are the providers `claude`, `codex`, `grok`, and `antigravity` |
 | `~/.cursor/rules/pstack-models.mdc` and its role lines (`arena runners`) | `~/.config/agent-workflows/models.toml` and its roles (`arena_runners`) |
 | "the Task tool rejects a slug" | the spawn or `aw-run` rejects the model |
 | `AskQuestion` | ask the user, with the CLI's structured question tool when it has one |
 | `create-skill` (Cursor built-in) | the CLI's `skill-creator` skill |
-| Cursor transcripts, `~/.cursor/projects/<slug>/agent-transcripts` | Claude Code `~/.claude/projects/<slug>/*.jsonl`, Codex `~/.codex/sessions/YYYY/MM/DD/*.jsonl`, Grok `~/.grok/sessions/<encoded-cwd>/<session-id>/chat_history.jsonl` |
-| `~/.cursor/skills/`, `.cursor/skills/` | `~/.claude/skills/`, `~/.codex/skills/`, or `~/.grok/skills/`; project `.claude/skills/`, `.agents/skills/`, or `.grok/skills/` |
-| Cursor restart, cloud-agent URL | CLI restart; a session id resumed with `claude --resume`, `codex resume`, or `grok --resume` |
+| Cursor transcripts, `~/.cursor/projects/<slug>/agent-transcripts` | Claude Code `~/.claude/projects/<slug>/*.jsonl`, Codex `~/.codex/sessions/YYYY/MM/DD/*.jsonl`, Grok `~/.grok/sessions/<encoded-cwd>/<session-id>/chat_history.jsonl`, Antigravity `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` |
+| `~/.cursor/skills/`, `.cursor/skills/` | `~/.claude/skills/`, `~/.codex/skills/`, `~/.grok/skills/`, or `~/.gemini/config/skills/`; project `.claude/skills/`, `.agents/skills/`, or `.grok/skills/` |
+| Cursor restart, cloud-agent URL | CLI restart; a session id resumed with `claude --resume`, `codex resume`, `grok --resume`, or `agy --conversation` |
 | Bugbot | review bots (Bugbot, Codex review, Claude review, and the like) |
 | `/loop` | `/loop` in Claude Code and Grok. Codex has no `/loop`, so re-run the check each turn |
 | fast slugs, fast mode | the CLI's fast speed tier. A role entry marks it as `model:effort:fast`, which `aw-run` applies to Codex models |
-| `/skill-name` invocation | unchanged in Claude Code and Grok. Codex invokes the same skill as `$skill-name` |
+| `/skill-name` invocation | unchanged in Claude Code, Grok, and Antigravity. Codex invokes the same skill as `$skill-name` |
 | `icon`, `color`, `is_background` frontmatter | removed. Skill `name` is the kebab-case directory name |
 
-Skills and plugins from other Cursor packages (`cursor-team-kit`'s `deslop`, `control-cli`, `control-ui`; Origin) stay named, marked as optional when installed. MCP references stay. All three CLIs support MCP.
+Skills and plugins from other Cursor packages (`cursor-team-kit`'s `deslop`, `control-cli`, `control-ui`; Origin) stay named, marked as optional when installed. MCP references stay. All four CLIs support MCP.
 
 ## Renamed
 
