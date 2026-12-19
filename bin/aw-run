@@ -25,7 +25,6 @@ import uuid
 
 EFFORTS = ["low", "medium", "high", "xhigh"]
 BUDGETS = {"unlimited": "xhigh", "large": "xhigh", "medium": "high", "small": "medium"}
-TEAM_ROLES = {"feature_refactoring", "bug_fix", "perf_issue", "hillclimb", "hardest_tasks", "delegate"}
 # A delegate's question goes to the lead that started it, which owns the delegate finishing and answers it.
 ASK_WAIT = 600
 LIMIT = re.compile(r"usage limit|rate limit|limit reached|quota|too many requests|resource[ _]exhausted|\b429\b", re.I)
@@ -596,13 +595,6 @@ def herdr_available():
 def team_mode(args, seats, pool, herdr) -> str | None:
     if args.teammate is not None:
         return args.teammate or args.role
-    if (not herdr or args.role not in TEAM_ROLES or pool or len(seats) != 1
-            or args.fresh or args.read_only or args.all or args.index is not None
-            or args.resolve or args.dismiss is not None):
-        return None
-    provider = seats[0]["provider"]
-    if provider == "inherit" or PROVIDERS[provider].get("herdr"):
-        return args.role
     return None
 
 
@@ -633,15 +625,8 @@ def teammate_brief(name, path, brief):
 
 def hc_launch(name, cwd, command, labels=None):
     placement = ["--rm"]
-    if labels:
-        lead = hc("get", os.environ["HC_TERMINAL_ID"], "--json")
-        space = lead["labels"].get("herdr.space")
-        placement = ["--no-parent"] if space else ["--outlive-parent"]
-        if space:
-            # One tab per teammate and folder, so parallel owners in their own worktrees do not share a tab.
-            labels = {**labels, "herdr.space": space, "herdr.tab": f"{labels['aw.team']}-{Path(cwd).name}"}
-        for key, value in labels.items():
-            placement.extend(["--label", f"{key}={value}"])
+    for key, value in (labels or {}).items():
+        placement.extend(["--label", f"{key}={value}"])
     return hc("run", "--bg", *placement, "--no-notify", "--name", name, "--cwd", str(cwd), "--json", "--",
               "env", f"AW_MODELS={starting_registry()}", f"AW_MODEL_FOLDER={os.environ.get('AW_MODEL_FOLDER', '')}",
               *command)["address"]
@@ -932,7 +917,7 @@ def run_role(args, registry, seats, pool, teammate=None, existing=None, folder_r
 
 def run_teammate(args, registry, seats, name, folder):
     busy_hint = ("Wait for it, pass --teammate <other-name> for work that does not write the same files, "
-                 "or pass --fresh for a one-shot run.")
+                 "or omit --teammate for a one-shot run.")
     path = team_log_path(name, args.cd)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
@@ -948,15 +933,15 @@ def run_teammate(args, registry, seats, name, folder):
             provider = labels.get("aw.provider")
             if provider not in {entry["provider"] for entry in registry["models"].values()}:
                 sys.exit(f"aw-run: teammate {name} in {existing['address']} uses {provider or 'an unknown provider'}, "
-                         "which is outside the active model registry. Dismiss it or run with --fresh.")
+                         "which is outside the active model registry. Dismiss it or omit --teammate for a one-shot run.")
             teammate_registry = labels.get("aw.registry")
             if (folder is not None or teammate_registry) and teammate_registry != os.environ["AW_MODELS"]:
                 reason = "a different" if teammate_registry else "an unknown"
                 sys.exit(f"aw-run: teammate {name} in {existing['address']} uses {reason} starting model registry. "
-                         "Dismiss it or run with --fresh.")
+                         "Dismiss it or omit --teammate for a one-shot run.")
             if folder is not None and not args.cd.is_relative_to(folder) and labels.get("aw.folder") != str(folder):
                 sys.exit(f"aw-run: teammate {name} in {existing['address']} started outside the current folder scope. "
-                         "Dismiss it or run with --fresh.")
+                         "Dismiss it or omit --teammate for a one-shot run.")
             status = (existing.get("status") or {}).get("state")
             if status not in ("idle", "done"):
                 sys.exit(f"aw-run: teammate {name} in {existing['address']} is {status or 'not ready'}. {busy_hint}")
@@ -969,8 +954,15 @@ def dismiss_teammate(name, cwd):
     terminal = find_teammate(name, cwd)
     if terminal:
         address = terminal["address"]
-        hc("kill", address, "--json")
-        hc("rm", address, "--json")
+        for action in ("kill", "rm"):
+            result = subprocess.run(["hc", action, address, "--json"], capture_output=True, text=True)
+            if result.returncode == 0:
+                continue
+            data = json_or(result.stdout, None) or json_or(result.stderr, None)
+            error = data.get("error") if isinstance(data, dict) else None
+            if isinstance(error, dict) and error.get("kind") == "not_found":
+                break
+            raise RuntimeError(result.stderr.strip() or result.stdout.strip() or f"hc {action} failed")
         print(f"aw-run: dismissed teammate {name} in {address}", file=sys.stderr)
     else:
         print(f"aw-run: no live teammate {name} in {cwd}", file=sys.stderr)
@@ -995,7 +987,7 @@ def main():
                       help="send a turn to a standing Herdr teammate (default name: role)")
     team.add_argument("--dismiss", nargs="?", const="", metavar="NAME",
                       help="kill and remove a standing Herdr teammate (default name: role)")
-    team.add_argument("--fresh", action="store_true", help="run a one-shot instead of using a standing teammate")
+    team.add_argument("--fresh", action="store_true", help="run a one-shot (default)")
     parser.add_argument("--no-fallback", action="store_true", help="fail instead of switching to a fallback")
     args = parser.parse_args()
     if args.teammate is not None or args.dismiss is not None:

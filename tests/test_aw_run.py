@@ -2,6 +2,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,16 +29,18 @@ class TeamMode(unittest.TestCase):
         seats = [{"provider": provider} for provider in providers]
         return aw_run.team_mode(args, seats, pool, herdr)
 
-    def test_code_role_uses_its_name_in_herdr(self):
-        for provider in ("codex", "claude", "antigravity", "inherit"):
-            with self.subTest(provider=provider):
-                self.assertEqual(self.mode(providers=(provider,)), "feature_refactoring")
+    def test_default_calls_run_one_shot_in_herdr(self):
+        for role in ("feature_refactoring", "bug_fix", "perf_issue", "hillclimb",
+                     "hardest_tasks", "delegate", "judgment_prose"):
+            for provider in ("codex", "claude", "antigravity", "inherit", "grok"):
+                with self.subTest(role=role, provider=provider):
+                    self.assertIsNone(self.mode(role=role, providers=(provider,)))
 
-    def test_ineligible_calls_run_one_shot(self):
+    def test_non_teammate_flags_run_one_shot(self):
         for options in (
             {"fresh": True}, {"read_only": True}, {"herdr": False}, {"pool": True},
-            {"role": "judgment_prose"}, {"all": True}, {"index": 0}, {"resolve": True},
-            {"dismiss": ""}, {"providers": ("codex", "claude")}, {"providers": ("grok",)},
+            {"all": True}, {"index": 0}, {"resolve": True}, {"dismiss": ""},
+            {"providers": ("codex", "claude")},
         ):
             with self.subTest(**options):
                 self.assertIsNone(self.mode(**options))
@@ -45,7 +49,177 @@ class TeamMode(unittest.TestCase):
         self.assertEqual(self.mode(teammate="second-builder"), "second-builder")
 
     def test_explicit_teammate_without_a_name_uses_the_role(self):
-        self.assertEqual(self.mode(role="judgment_prose", teammate=""), "judgment_prose")
+        for role in ("judgment_prose", "bug_fix"):
+            with self.subTest(role=role):
+                self.assertEqual(self.mode(role=role, teammate=""), role)
+
+
+class HerdrPlacementAndLifecycle(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.home = Path(scratch.name)
+        self.tools = self.home / "bin"
+        self.tools.mkdir()
+        self.registry = self.home / ".config/agent-workflows/models.toml"
+        self.registry.parent.mkdir(parents=True)
+        self.registry.write_text("""
+[models.sol]
+provider = "codex"
+model = "test-codex"
+
+[roles]
+bug_fix = "sol:medium"
+""")
+        self.hc_log = self.home / "hc-calls.jsonl"
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": str(self.tools),
+            "AW_HERDR": "1",
+            "HC_TERMINAL_ID": "t1",
+            "HC_LOG": str(self.hc_log),
+        }
+        self.fake("codex", "")
+
+    def fake(self, name, source):
+        path = self.tools / name
+        path.write_text(f"#!{sys.executable}\n" + source)
+        path.chmod(0o755)
+
+    def cli(self, *args, stdin="", env=None):
+        return subprocess.run([sys.executable, str(BIN), *args], input=stdin, text=True,
+                              capture_output=True, cwd=self.home, env=env or self.env, timeout=10)
+
+    def hc_calls(self):
+        return [json.loads(line) for line in self.hc_log.read_text().splitlines()]
+
+    def install_run_hc(self):
+        self.fake("hc", """
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path(os.environ["HC_LOG"]).open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+action = args[0]
+if action == "ls":
+    print(json.dumps({"terminals": []}))
+elif action == "run":
+    print(json.dumps({"address": "t2"}))
+elif action == "get":
+    print(json.dumps({"state": "live", "address": args[1], "status": {"state": "idle"}, "labels": {}}))
+elif action == "send":
+    sessions = Path.home() / ".codex" / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    rollout = sessions / "rollout-test.jsonl"
+    rows = [
+        {"type": "response_item", "payload": {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": args[2]}]}},
+        {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "Done."}},
+    ]
+    rollout.write_text("\\n".join(map(json.dumps, rows)) + "\\n")
+    print(json.dumps({"wait": {"reason": "status", "status": "done"}}))
+elif action == "kill":
+    print(json.dumps({"ok": True}))
+""")
+
+    def test_default_run_attaches_one_shot_and_kills_on_completion(self):
+        self.install_run_hc()
+        result = self.cli("bug_fix", "--lead", stdin="Fix the bug")
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "Done."), result.stderr)
+        calls = self.hc_calls()
+        run_call = next(call for call in calls if call[0] == "run")
+        run_flags = run_call[:run_call.index("--")]
+        self.assertIn("--rm", run_flags)
+        self.assertNotIn("--no-parent", run_flags)
+        self.assertNotIn("--outlive-parent", run_flags)
+        self.assertNotIn("--label", run_flags)
+        self.assertFalse(any("herdr.space=" in arg or "herdr.tab=" in arg for arg in run_flags))
+        self.assertNotIn(["get", "t1", "--json"], calls)
+        self.assertIn(["kill", "t2"], calls)
+
+    def test_explicit_teammate_attaches_with_rm_and_stays_alive(self):
+        self.install_run_hc()
+        result = self.cli("bug_fix", "--lead", "--teammate", stdin="Fix the bug")
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "Done."), result.stderr)
+        calls = self.hc_calls()
+        run_call = next(call for call in calls if call[0] == "run")
+        run_flags = run_call[:run_call.index("--")]
+        self.assertIn("--rm", run_flags)
+        self.assertNotIn("--no-parent", run_flags)
+        self.assertNotIn("--outlive-parent", run_flags)
+        labels = {run_flags[i + 1].split("=", 1)[0]: run_flags[i + 1].split("=", 1)[1]
+                  for i, arg in enumerate(run_flags) if arg == "--label"}
+        self.assertEqual(labels["aw.team"], "bug_fix")
+        self.assertEqual(labels["aw.cwd"], str(self.home.resolve()))
+        self.assertEqual(labels["aw.provider"], "codex")
+        self.assertEqual(labels["aw.registry"], str(self.registry.resolve()))
+        self.assertIn("aw.session", labels)
+        self.assertNotIn("herdr.space", labels)
+        self.assertNotIn("herdr.tab", labels)
+        self.assertNotIn(["get", "t1", "--json"], calls)
+        self.assertFalse(any(call[0] == "kill" for call in calls))
+
+    def install_dismiss_hc(self):
+        self.fake("hc", """
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path(os.environ["HC_LOG"]).open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+action = args[0]
+if action == "ls":
+    print(json.dumps({"terminals": [{"address": "t2", "state": "live"}]}))
+elif action == "get":
+    print(json.dumps({"state": "live", "address": "t2", "labels": {"aw.cwd": os.environ["TEAM_CWD"]}}))
+elif action == "kill":
+    mode = os.environ["KILL_MODE"]
+    if mode == "not_found":
+        print(json.dumps({"error": {"kind": "not_found", "message": "t2 was removed"}}))
+        sys.exit(3)
+    elif mode == "error":
+        print(json.dumps({"error": {"kind": "internal", "message": "daemon failed"}}))
+        sys.exit(1)
+    else:
+        print(json.dumps({"ok": True}))
+elif action == "rm":
+    if os.environ.get("RM_MODE") == "not_found":
+        print(json.dumps({"error": {"kind": "not_found", "message": "t2 was removed"}}))
+        sys.exit(3)
+    print(json.dumps({"ok": True}))
+""")
+
+    def test_dismiss_handles_rm_not_found_and_non_rm_and_errors(self):
+        self.install_dismiss_hc()
+        base_env = self.env | {"TEAM_CWD": str(self.home.resolve())}
+
+        self.hc_log.unlink(missing_ok=True)
+        result = self.cli("bug_fix", "--dismiss", env=base_env | {"KILL_MODE": "not_found"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("dismissed teammate bug_fix in t2", result.stderr)
+        calls = self.hc_calls()
+        self.assertIn(["kill", "t2", "--json"], calls)
+        self.assertNotIn(["rm", "t2", "--json"], calls)
+
+        for rm_mode in ("ok", "not_found"):
+            with self.subTest(rm_mode=rm_mode):
+                self.hc_log.unlink(missing_ok=True)
+                result = self.cli("bug_fix", "--dismiss",
+                                  env=base_env | {"KILL_MODE": "ok", "RM_MODE": rm_mode})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("dismissed teammate bug_fix in t2", result.stderr)
+                calls = self.hc_calls()
+                self.assertIn(["kill", "t2", "--json"], calls)
+                self.assertIn(["rm", "t2", "--json"], calls)
+
+        self.hc_log.unlink(missing_ok=True)
+        result = self.cli("bug_fix", "--dismiss", env=base_env | {"KILL_MODE": "error"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("daemon failed", result.stderr)
+        calls = self.hc_calls()
+        self.assertIn(["kill", "t2", "--json"], calls)
+        self.assertNotIn(["rm", "t2", "--json"], calls)
 
 
 def assistant(message_id, stop_reason, *blocks):
